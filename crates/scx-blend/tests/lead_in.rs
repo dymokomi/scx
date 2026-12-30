@@ -15,7 +15,10 @@
 
 use std::f64::consts::{PI, TAU};
 
-use scx_blend::{BlendAsk, Blended, InsertError, PlanError, Size, SizeError, TraceError, blend};
+use scx_blend::{
+    BlendAsk, BlendOptions, Blended, InsertError, PlanError, Size, SizeError, TraceError, blend,
+    blend_ends, classify, least_setback, plan, plan_across_seams, setback_hole, setbacks,
+};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{PlainCx, Scratch};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
@@ -352,5 +355,81 @@ fn a_circle_touched_is_asked_of_a_lead_in_only_and_above_zero() {
     }
     for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert_eq!(refused(size, section(1.0)).name(), "size_not_positive");
+    }
+}
+
+/// An ask of no edge is refused as one, alone and beside an ask of an edge.
+#[test]
+fn a_circle_touched_on_no_edge_is_refused_as_an_ask_of_none() {
+    let block = block();
+    let ask = |edges: Vec<EdgeId>| BlendAsk {
+        edges,
+        size: Size::Touches(mm(2.0)),
+        section: section(1.0),
+    };
+    let edge = edge_through(&block, Point3::new(20.0, 30.0, 20.0));
+    for (asks, none) in [
+        (vec![ask(vec![])], 0),
+        (vec![ask(vec![edge]), ask(vec![])], 1),
+    ] {
+        let doc = Document::default();
+        let tol = doc.resolution().approx();
+        let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+        let refused = PlanError::NoEdges { ask: none };
+        let e = plan(&block, &asks, tol, &mut budget, &stop).unwrap_err();
+        assert_eq!(e, refused);
+        let e = plan_across_seams(&block, &asks, tol, &mut budget, &stop).unwrap_err();
+        assert_eq!(e, refused);
+        let e = blend(&block, &asks, &mut PlainCx::new().cx(&doc)).unwrap_err();
+        assert_eq!(e, InsertError::Plan(refused));
+        let ends = blend_ends(
+            &block,
+            &asks,
+            &BlendOptions::default(),
+            &mut PlainCx::new().cx(&doc),
+        );
+        assert_eq!(ends.unwrap().len(), 2 * none);
+    }
+}
+
+/// What a corner of two and of three lead-ins is told to be does not hang on how their size is asked:
+/// by the circle touched, or by its ball.
+#[test]
+fn a_corner_is_read_alike_by_the_circle_touched_and_by_its_ball() {
+    let block = block();
+    let at = Point3::new(40.0, 30.0, 20.0);
+    let meet: Vec<EdgeId> = (block.edges())
+        .filter(|e| {
+            (e.ends().iter()).any(|&v| (block.vertex(v).unwrap().point() - at).length() < 1e-9)
+        })
+        .map(scx_brep::Edge::id)
+        .collect();
+    assert_eq!(meet.len(), 3);
+    let (opts, stop) = (BlendOptions::default(), Stop::new());
+    let tol = Document::default().resolution().approx();
+    for edges in [meet[..2].to_vec(), meet] {
+        let asked = |size| {
+            [BlendAsk {
+                edges: edges.clone(),
+                size,
+                section: section(1.0),
+            }]
+        };
+        let read = |asks: &[BlendAsk]| {
+            let mut budget = Budget::unlimited();
+            let plan = plan(&block, asks, tol, &mut budget, &stop).unwrap();
+            let corner = (plan.corners().iter())
+                .find(|c| (block.vertex(c.vertex()).unwrap().point() - at).length() < 1e-9)
+                .unwrap();
+            (
+                classify(&block, &plan, asks, corner, &opts),
+                setbacks(&block, &plan, asks, corner, &opts, &mut budget, &stop),
+                least_setback(&block, &plan, asks, corner, &mut budget, &stop),
+                setback_hole(&block, &plan, asks, corner, &opts, &mut budget, &stop),
+            )
+        };
+        let ball = LeadIn::new(1.0).unwrap().ball(mm(2.0));
+        let (circle, ball) = (asked(Size::Touches(mm(2.0))), asked(Size::Radius(ball)));
+        assert_eq!(read(&circle), read(&ball), "{} edges", edges.len());
     }
 }

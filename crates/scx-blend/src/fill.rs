@@ -485,6 +485,8 @@ pub fn setback_fill(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<SetbackFill, FillError> {
+    let asks = crate::touching::balls(asks);
+    let asks = asks.as_ref();
     match fill_bending(body, plan, asks, corner, opts, Bend::Ball, budget, stop) {
         // Retry, declared (row PF8521; scx's own, [`Owed::ScxRetry`] on the fill): whether the
         // ball's point leaves room for a fill that bends one way, its certificate alone tells
@@ -2032,6 +2034,8 @@ pub fn g1_scale(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<ScaleSearch, FillError> {
+    let asks = crate::touching::balls(asks);
+    let asks = asks.as_ref();
     search_scale(grid, Monotone::unproven(), |k| {
         let at = scaled_options(body, plan, asks, corner, opts, k, budget, stop)?;
         match setback_fill(body, plan, asks, corner, &at, budget, stop) {

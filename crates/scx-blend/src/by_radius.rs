@@ -1235,7 +1235,8 @@ impl Read {
             InsertError::Geom { cause, .. } => match cause {
                 GeomError::PastSideEdge { edge, fits, .. }
                 | GeomError::OverflowsSideEdge { edge, fits, .. }
-                | GeomError::PassesOverEndFace { edge, fits, .. } => {
+                | GeomError::PassesOverEndFace { edge, fits, .. }
+                | GeomError::Grazes { edge, fits, .. } => {
                     *fits = self.radius(*edge, *fits);
                 }
                 GeomError::EndsCross {
@@ -1299,11 +1300,12 @@ impl Read {
                     *b *= *offset / before;
                 }
             }
-            TraceError::BallFolds {
-                edge,
-                radius,
-                fits: Some(fits),
-            } => self.in_proportion(*edge, radius, fits),
+            TraceError::BallFolds { edge, radius, fits } => {
+                self.in_proportion(*edge, radius, fits.as_mut().unwrap_or(&mut 0.0));
+            }
+            TraceError::RollsPastEnd { edge, fits, .. } => {
+                *fits = fits.map(|f| self.radius(*edge, f)).filter(|&f| f > 0.0);
+            }
             TraceError::RailBelowResolution {
                 edge,
                 fits,
@@ -1313,7 +1315,8 @@ impl Read {
                 *fits = self.radius(*edge, *fits);
                 *point_size = self.radius(*edge, *point_size);
             }
-            TraceError::RailPastAxis { edge, fits } => *fits = self.radius(*edge, *fits),
+            TraceError::OffsetCollapses { edge, fits, .. }
+            | TraceError::RailPastAxis { edge, fits } => *fits = self.radius(*edge, *fits),
             _ => {}
         }
     }

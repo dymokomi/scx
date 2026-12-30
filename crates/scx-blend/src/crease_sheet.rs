@@ -2074,6 +2074,10 @@ pub fn crease_sheet(
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Option<CreaseSheet>, InsertError> {
+    if let Some(read) = crate::touching::read(asks).map_err(InsertError::Plan)? {
+        return crease_sheet(body, &read.asks, reads, tolerance, budget, cx)
+            .map_err(|e| read.refused(e));
+    }
     let end_at = crate::ends::in_order(reads.end_at, budget, cx.stop)?;
     let reads = crate::Reads {
         end_at: &end_at,

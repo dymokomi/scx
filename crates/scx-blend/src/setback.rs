@@ -565,6 +565,8 @@ pub fn setback_hole(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<SetbackHole, HoleError> {
+    let asks = crate::touching::balls(asks);
+    let asks = asks.as_ref();
     hole(body, plan, asks, corner, opts, false, budget, stop)
 }
 
@@ -1684,6 +1686,8 @@ pub fn scaled_options(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<BlendOptions, HoleError> {
+    let asks = crate::touching::balls(asks);
+    let asks = asks.as_ref();
     let sets = setbacks(body, plan, asks, corner, opts, budget, stop)?;
     let mut out = opts.clone();
     let mine = sets.iter().map(|s| SetBack {
@@ -1896,6 +1900,8 @@ pub fn open_scale(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<ScaleSearch, HoleError> {
+    let asks = crate::touching::balls(asks);
+    let asks = asks.as_ref();
     // the argument is of straight rails: on a net they may bend, and nothing is proved
     let monotone = if general::takes(body, plan, corner) {
         Monotone::unproven()

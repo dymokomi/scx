@@ -8,6 +8,7 @@
 //! blend is that of a ball ([`Size::Radius`]). What it answers is put back in the terms asked: a size
 //! a refusal names is the circle's ([`Read::refused`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::EdgeId;
@@ -16,21 +17,21 @@ use crate::by_radius::Read;
 use crate::{BlendAsk, PlanError, Size, SizeError, TraceError};
 
 /// `asks` with each circle touched read as the ball whose feet the rails are; `None` where no ask
-/// names one.
+/// of an edge names one.
 ///
 /// # Errors
 ///
 /// [`SizeError::NotPositive`], and [`SizeError::TouchesNeedsLeadIn`] for a section that is no
 /// lead-in, on the ask's first edge.
 pub(crate) fn read(asks: &[BlendAsk]) -> Result<Option<Read>, PlanError> {
-    if !asks.iter().any(|a| matches!(a.size, Size::Touches(_))) {
+    // an ask of no edge is the plan's to refuse, and stays as asked
+    if !(asks.iter()).any(|a| matches!(a.size, Size::Touches(_)) && !a.edges.is_empty()) {
         return Ok(None);
     }
     let (mut sizes, mut others) = (BTreeMap::new(), BTreeSet::new());
     let mut out = Vec::with_capacity(asks.len());
     for ask in asks {
         let mut ask = ask.clone();
-        // an ask of no edge is the plan's to refuse
         if let (Size::Touches(circle), Some(&edge)) = (&ask.size, ask.edges.first()) {
             let ball =
                 Size::ball_touching(*circle, ask.section).map_err(|cause| of(edge, cause))?;
@@ -42,6 +43,15 @@ pub(crate) fn read(asks: &[BlendAsk]) -> Result<Option<Read>, PlanError> {
         out.push(ask);
     }
     Ok(Some(Read::in_ratio(out, sizes, others)))
+}
+
+/// `asks` as [`read`] has them, for a question about the plan made of them: a plan is of balls. What
+/// can't be read is not planned, and stays as asked.
+pub(crate) fn balls(asks: &[BlendAsk]) -> Cow<'_, [BlendAsk]> {
+    match read(asks) {
+        Ok(Some(read)) => Cow::Owned(read.asks),
+        Ok(None) | Err(_) => Cow::Borrowed(asks),
+    }
 }
 
 /// The refusal of the size asked at `edge`.
