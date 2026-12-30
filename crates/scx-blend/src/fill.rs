@@ -78,7 +78,8 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_surface::Surface;
 use scx_surface::blend::{
-    Blend, NetError, NetFit, Section, SectionMemo, Side, Size as BallSize, StationCache, Support,
+    Blend, Fullness, NetError, NetFit, Section, SectionMemo, Side, Size as BallSize, StationCache,
+    Support,
 };
 use scx_surface::certificate::SpanBound;
 
@@ -90,11 +91,12 @@ use crate::corner::curved::{
 use crate::corner::quadric_ball::Quadric;
 use crate::corner::{BlendOptions, Order2Fill, ask_of, room_and_cut, smooth_planar};
 use crate::planar_fill::curved::{CurvedInput, FillFace, curved_fill};
+use crate::planar_fill::flow::flow_fill;
 use crate::planar_fill::graph::{common_point, graph_fill};
 use crate::planar_fill::mvs::mvs_fill_g2;
 use crate::planar_fill::{
-    FacePlane, FillSheet, FillSide, HomNet, PlanarFillRefusal, Work, certify, clear_of_faces,
-    planar_fill, sheet,
+    FacePlane, FillSheet, FillSide, HomNet, PlanarFill, PlanarFillRefusal, Work, certify,
+    clear_of_faces, planar_fill, sheet,
 };
 use crate::runout::outward;
 use crate::setback::piece::{Chart, CornerPiece, Holds, OtherEdge, section_trace};
@@ -1670,7 +1672,7 @@ fn gn_refusal(
 /// builds, its sheet's inner edges recorded as owing that certificate
 /// ([`Owed::ConvexFill`]): the pin builds that fill too, its certificate a degree preference
 /// only (#13775). A corner of both convexities asks no shape beyond the fold test every fill
-/// is held to.
+/// is held to. A square corner of three alike lead-ins is one shape of its own ([`flow_fill`]).
 fn order2_fill(
     body: &Brep,
     plan: &Plan,
@@ -1683,10 +1685,19 @@ fn order2_fill(
     let mut hole = hole(body, plan, asks, corner, opts, true, work.budget, work.stop)?;
     let mut memo = SectionMemo::new();
     let mut sides = Vec::with_capacity(hole.sections.len());
+    let mut lead_ins = true;
     for section in &mut hole.sections {
         let [face, _] = section.faces;
         let smooth = ask_of(plan, asks, section.edge).map(|a| a.section);
         let smooth = smooth.ok_or(defect("a round without an ask"))?;
+        lead_ins = lead_ins
+            && matches!(
+                smooth,
+                Section::Smooth {
+                    fullness: Fullness::LeadIn(_),
+                    ..
+                }
+            );
         let curve = round_section(body, section, smooth, &mut memo)?.0;
         sides.push(FillSide {
             section: one_span(&curve)?,
@@ -1700,31 +1711,27 @@ fn order2_fill(
     let tolerance = body.resolution().approx().mm();
     let vertex = body.vertex(corner.vertex()).map(scx_brep::Vertex::point);
     let vertex = vertex.ok_or(defect("the corner's vertex"))?;
-    let fill = match opts.order2_fill {
-        Order2Fill::Planar => match certify::axis(&sides) {
-            Some(e) => {
-                let mut convex = |nets: &[HomNet], work: &mut Work<'_>| {
-                    let marks = certify::sides_on_planes(&sides, nets);
-                    certify::certified_convex(nets, &marks, e, work)
-                };
-                planar_fill(&sides, tolerance, &mut convex, work)?
-            }
-            None => planar_fill(&sides, tolerance, &mut |_, _| Ok(true), work)?,
-        },
-        // asked for by the caller: its refusal is the corner's, never the planar fill instead
-        Order2Fill::MinimumVariation => {
-            let fill = mvs_fill_g2(&sides, tolerance, work)?;
-            if !fill.shaped {
-                return Err(FillError::Planar(
-                    PlanarFillRefusal::MinimumVariationNotCertified,
-                ));
-            }
-            fill
-        }
+    let clear = |fill: &PlanarFill, work: &mut Work<'_>| {
+        clear_of_faces(&sides, &fill.nets, vertex, tolerance, work)
     };
-    if !clear_of_faces(&sides, &fill.nets, vertex, tolerance, work)? {
-        return Err(FillError::Planar(PlanarFillRefusal::ReachesFace));
+    let mut one_shape = None;
+    if lead_ins && opts.order2_fill == Order2Fill::Planar {
+        one_shape = flow_fill(&sides, tolerance, work)?;
+        if let Some(fill) = &one_shape
+            && !clear(fill, work)?
+        {
+            one_shape = None;
+        }
     }
+    let fill = if let Some(fill) = one_shape {
+        fill
+    } else {
+        let fill = planes_fill(&sides, tolerance, opts.order2_fill, work)?;
+        if !clear(&fill, work)? {
+            return Err(FillError::Planar(PlanarFillRefusal::ReachesFace));
+        }
+        fill
+    };
     let doc = Document::with_resolution(body.resolution());
     let owed = (!fill.shaped).then_some(Owed::ConvexFill);
     let FillSheet { body, faces, rims } = sheet(&fill.surfaces, doc, owed)?;
@@ -1736,6 +1743,38 @@ fn order2_fill(
         rims,
         sides: Vec::new(),
     })
+}
+
+/// The fill of `sides` for every section but an alike corner's of lead-ins: `asked`, its least
+/// degree certified to bend one way, or that of least variation.
+fn planes_fill(
+    sides: &[FillSide],
+    tolerance: f64,
+    asked: Order2Fill,
+    work: &mut Work<'_>,
+) -> Result<PlanarFill, FillError> {
+    match asked {
+        Order2Fill::Planar => match certify::axis(sides) {
+            Some(e) => {
+                let mut convex = |nets: &[HomNet], work: &mut Work<'_>| {
+                    let marks = certify::sides_on_planes(sides, nets);
+                    certify::certified_convex(nets, &marks, e, work)
+                };
+                planar_fill(sides, tolerance, &mut convex, work)
+            }
+            None => planar_fill(sides, tolerance, &mut |_, _| Ok(true), work),
+        },
+        // asked for by the caller: its refusal is the corner's, never the planar fill instead
+        Order2Fill::MinimumVariation => {
+            let fill = mvs_fill_g2(sides, tolerance, work)?;
+            if !fill.shaped {
+                return Err(FillError::Planar(
+                    PlanarFillRefusal::MinimumVariationNotCertified,
+                ));
+            }
+            Ok(fill)
+        }
+    }
 }
 
 /// A one-span section's homogeneous points.
