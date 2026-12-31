@@ -341,7 +341,14 @@ impl Rows {
 /// The fits one pass has made, each by the section it is of, which says the setback too: a part's
 /// corners are often one corner in several places, and in its own coordinates the fit is the same.
 #[derive(Default)]
-pub(crate) struct CornerFits(Vec<(Vec<[f64; 4]>, Option<Fitted>)>);
+pub(crate) struct CornerFits(Vec<KeptFit>);
+
+struct KeptFit {
+    section: Vec<[f64; 4]>,
+    fitted: Option<Fitted>,
+    /// The work it took, which each corner that takes it is charged.
+    work: u64,
+}
 
 /// How far, over the distance at which the rounds start, two corners of one fit may differ: the
 /// rounding of their places, far within the fit's own distance from the formula.
@@ -358,15 +365,20 @@ impl CornerFits {
                     .zip(corner.section.iter().flatten())
                     .all(|(a, b)| (a - b).abs() <= ONE_FIT)
         };
-        let kept = self.0.iter().position(|(kept, _)| same(kept));
-        let at = if let Some(at) = kept {
+        let at = if let Some(at) = self.0.iter().position(|kept| same(&kept.section)) {
+            work.units(self.0.get(at).map_or(0, |kept| kept.work))?;
             at
         } else {
+            let before = work.budget.used();
             let fitted = corner.fit(work)?;
-            self.0.push((corner.section.clone(), fitted));
+            self.0.push(KeptFit {
+                section: corner.section.clone(),
+                fitted,
+                work: work.budget.used() - before,
+            });
             self.0.len() - 1
         };
-        Ok(self.0.get(at).and_then(|(_, fitted)| fitted.as_ref()))
+        Ok(self.0.get(at).and_then(|kept| kept.fitted.as_ref()))
     }
 }
 

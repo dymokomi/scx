@@ -282,8 +282,13 @@ pub(crate) struct Work<'a> {
 impl Work<'_> {
     /// One unit of work.
     pub(crate) fn unit(&mut self) -> Result<(), FillError> {
+        self.units(1)
+    }
+
+    /// Charges `units` at once: what a kept result took when it was made.
+    pub(crate) fn units(&mut self, units: u64) -> Result<(), FillError> {
         self.stop.check().map_err(|_| PatchError::Stopped)?;
-        self.budget.charge(1).map_err(PatchError::Exhausted)?;
+        self.budget.charge(units).map_err(PatchError::Exhausted)?;
         Ok(())
     }
 }

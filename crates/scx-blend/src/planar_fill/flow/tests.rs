@@ -323,3 +323,32 @@ fn alike_corners_share_one_fit() {
     }
     assert_eq!(shared(&corner(1.0, 2.0, 1.0, 1.0)).1, 3);
 }
+
+/// A corner that takes a kept fit is charged what the fit took when it was made, so the work runs out
+/// at the same corner whether fits are shared or not, and a set stop is seen there too.
+#[test]
+fn a_shared_fit_is_charged_as_when_it_was_made() {
+    let sides = corner(1.0, 2.0, 1.0, 1.0);
+    let took = |fits: &mut CornerFits, limit: u64, stop: &Stop| {
+        let mut budget = Budget::new(limit);
+        let mut work = Work {
+            budget: &mut budget,
+            stop,
+        };
+        let built = flow_fill(&sides, 1e-6, fits, &mut work).map(|fill| fill.is_some());
+        (built, budget.used())
+    };
+    let mut fits = CornerFits::default();
+    let (built, first) = took(&mut fits, 1_000, &Stop::new());
+    assert!(matches!(built, Ok(true)) && first > 1, "{built:?}, {first}");
+    let (built, again) = took(&mut fits, first, &Stop::new());
+    assert!(
+        matches!(built, Ok(true)) && again == first,
+        "{again}, not {first}"
+    );
+    assert!(took(&mut fits, first - 1, &Stop::new()).0.is_err());
+    let stop = Stop::new();
+    stop.set();
+    assert!(took(&mut fits, first, &stop).0.is_err());
+    assert_eq!(fits.0.len(), 1);
+}
