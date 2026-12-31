@@ -91,7 +91,7 @@ use crate::corner::curved::{
 use crate::corner::quadric_ball::Quadric;
 use crate::corner::{BlendOptions, Order2Fill, ask_of, room_and_cut, smooth_planar};
 use crate::planar_fill::curved::{CurvedInput, FillFace, curved_fill};
-use crate::planar_fill::flow::flow_fill;
+use crate::planar_fill::flow::{CornerFits, flow_fill};
 use crate::planar_fill::graph::{common_point, graph_fill};
 use crate::planar_fill::mvs::mvs_fill_g2;
 use crate::planar_fill::{
@@ -980,6 +980,7 @@ pub(crate) fn corner_fill(
     asks: &[BlendAsk],
     corner: &Corner,
     opts: &BlendOptions,
+    fits: &mut CornerFits,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<CornerFill, FillError> {
@@ -998,7 +999,15 @@ pub(crate) fn corner_fill(
         return Ok(fill);
     }
     if smooth_planar(body, plan, asks, corner) {
-        return order2_fill(body, plan, asks, corner, opts, &mut Work { budget, stop });
+        return order2_fill(
+            body,
+            plan,
+            asks,
+            corner,
+            opts,
+            fits,
+            &mut Work { budget, stop },
+        );
     }
     let smooth = corner.blended().iter().any(|&e| {
         ask_of(plan, asks, e).is_some_and(|a| matches!(a.section, Section::Smooth { .. }))
@@ -1679,6 +1688,7 @@ fn order2_fill(
     asks: &[BlendAsk],
     corner: &Corner,
     opts: &BlendOptions,
+    fits: &mut CornerFits,
     work: &mut Work<'_>,
 ) -> Result<CornerFill, FillError> {
     needs_exact(plan, asks, corner, opts)?;
@@ -1716,7 +1726,7 @@ fn order2_fill(
     };
     let mut one_shape = None;
     if lead_ins && opts.order2_fill == Order2Fill::Planar {
-        one_shape = flow_fill(&sides, tolerance, work)?;
+        one_shape = flow_fill(&sides, tolerance, fits, work)?;
         if let Some(fill) = &one_shape
             && !clear(fill, work)?
         {

@@ -97,15 +97,16 @@ type Triple = [f64; 3];
 pub(crate) fn flow_fill(
     sides: &[FillSide],
     tolerance: f64,
+    fits: &mut CornerFits,
     work: &mut Work<'_>,
 ) -> Result<Option<PlanarFill>, FillError> {
     let Some(corner) = Square::of(sides)? else {
         return Ok(None);
     };
-    let Some(fitted) = corner.fit(work)? else {
+    let Some(fitted) = fits.of(&corner, work)? else {
         return Ok(None);
     };
-    let nets = corner.nets(sides, &fitted)?;
+    let nets = corner.nets(sides, fitted)?;
     let sound = |s: &NurbsSurface<3>| nurbs_health(s).is_healthy();
     Ok(built(sides, nets, DEGREE, tolerance, &sound, work)?.ok())
 }
@@ -334,6 +335,38 @@ impl Rows {
             out.b.push(*b);
         }
         Some(out)
+    }
+}
+
+/// The fits one pass has made, each by the section it is of, which says the setback too: a part's
+/// corners are often one corner in several places, and in its own coordinates the fit is the same.
+#[derive(Default)]
+pub(crate) struct CornerFits(Vec<(Vec<[f64; 4]>, Option<Fitted>)>);
+
+/// How far, over the distance at which the rounds start, two corners of one fit may differ: the
+/// rounding of their places, far within the fit's own distance from the formula.
+const ONE_FIT: f64 = 1e-11;
+
+impl CornerFits {
+    /// The fit of `corner`, made where none of its section and setback is kept.
+    fn of(&mut self, corner: &Square, work: &mut Work<'_>) -> Result<Option<&Fitted>, FillError> {
+        let same = |kept: &[[f64; 4]]| {
+            kept.len() == corner.section.len()
+                && kept
+                    .iter()
+                    .flatten()
+                    .zip(corner.section.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() <= ONE_FIT)
+        };
+        let kept = self.0.iter().position(|(kept, _)| same(kept));
+        let at = if let Some(at) = kept {
+            at
+        } else {
+            let fitted = corner.fit(work)?;
+            self.0.push((corner.section.clone(), fitted));
+            self.0.len() - 1
+        };
+        Ok(self.0.get(at).and_then(|(_, fitted)| fitted.as_ref()))
     }
 }
 

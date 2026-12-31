@@ -8,7 +8,7 @@ use scx_num::fmath;
 use scx_num::vector3d::{Point3, Vec3};
 
 use super::super::{FacePlane, FillSide, HomNet, Jets, PlanarFill, Work, basis, raised};
-use super::{Square, Wall, flow_fill};
+use super::{CornerFits, Square, Wall, flow_fill};
 
 fn worked<T>(f: impl FnOnce(&mut Work<'_>) -> T) -> T {
     f(&mut Work {
@@ -76,7 +76,9 @@ fn corner(length: f64, setback: f64, r: f64, out: f64) -> Vec<FillSide> {
 }
 
 fn filled(sides: &[FillSide]) -> PlanarFill {
-    worked(|w| flow_fill(sides, 1e-6, w)).unwrap().unwrap()
+    worked(|w| flow_fill(sides, 1e-6, &mut CornerFits::default(), w))
+        .unwrap()
+        .unwrap()
 }
 
 /// How a fill of the corner of radius 1 compares with the formula.
@@ -260,7 +262,11 @@ fn the_shape_has_the_corners_symmetry() {
 /// back further or less than the outlines allow.
 #[test]
 fn other_corners_are_left() {
-    let left = |sides: &[FillSide]| worked(|w| flow_fill(sides, 1e-6, w)).unwrap().is_none();
+    let left = |sides: &[FillSide]| {
+        worked(|w| flow_fill(sides, 1e-6, &mut CornerFits::default(), w))
+            .unwrap()
+            .is_none()
+    };
     let square = corner(1.0, 2.0, 1.0, 1.0);
     assert!(!left(&square));
     let mut slanted = square.clone();
@@ -279,4 +285,41 @@ fn other_corners_are_left() {
     assert!(left(&higher));
     assert!(left(&corner(1.0, 1.4, 1.0, 1.0)) && left(&corner(1.0, 2.6, 1.0, 1.0)));
     assert!(left(&square[..2]));
+}
+
+/// Corners of one section and setback share one fit, wherever they are and whatever their size:
+/// each is the first one's image, to rounding. One of another setback or lead-in has the fit it
+/// has on its own.
+#[test]
+fn alike_corners_share_one_fit() {
+    let mut fits = CornerFits::default();
+    let mut shared = |sides: &[FillSide]| {
+        let fill = worked(|w| flow_fill(sides, 1e-6, &mut fits, w));
+        (fill.unwrap().unwrap(), fits.0.len())
+    };
+    let near = |a: &PlanarFill, b: &PlanarFill, r: f64| {
+        a.nets.iter().zip(&b.nets).all(|(a, b)| {
+            let points = a.pts.iter().zip(&b.pts);
+            points.clone().count() == a.pts.len()
+                && points.into_iter().all(|(a, &[x, y, z, w])| {
+                    let image = [x * r, y * r, z * r, w];
+                    a.iter().zip(image).all(|(a, b)| (a - b).abs() < 1e-12 * r)
+                })
+        })
+    };
+    let (first, count) = shared(&corner(1.0, 2.0, 1.0, 1.0));
+    assert_eq!(count, 1);
+    for (r, out) in [(3.7, -1.0), (0.3, 1.0)] {
+        let (fill, count) = shared(&corner(1.0, 2.0, r, out));
+        assert!(count == 1 && near(&fill, &first, r), "{r}");
+    }
+    for (i, sides) in [corner(1.0, 1.9, 1.0, 1.0), corner(0.5, 2.0, 1.0, 1.0)]
+        .iter()
+        .enumerate()
+    {
+        let (fill, count) = shared(sides);
+        assert!(count == i + 2 && near(&fill, &filled(sides), 1.0), "{i}");
+        assert!(!near(&fill, &first, 1.0), "{i}");
+    }
+    assert_eq!(shared(&corner(1.0, 2.0, 1.0, 1.0)).1, 3);
 }
