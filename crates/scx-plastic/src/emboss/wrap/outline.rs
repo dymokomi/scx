@@ -22,6 +22,7 @@ use scx_num::frame::Sense;
 use scx_num::units::Length;
 use scx_num::vector2d::Vec2;
 use scx_num::vector3d::{Point3, Vec3};
+use scx_num::wrap_angle;
 use scx_planar::{Place, Region, Segment};
 
 use super::{Laid, Pay, Wall, segments};
@@ -367,12 +368,6 @@ pub(super) fn angle(w: &Wall, p: Point3) -> f64 {
     angle_about(p, w.o, w.axis, w.radial, w.round)
 }
 
-/// `d` taken into `(-pi, pi]`.
-fn wrapped(d: f64) -> f64 {
-    let d = d.rem_euclid(TAU);
-    if d > TAU / 2.0 { d - TAU } else { d }
-}
-
 /// The wall face's boundary in wall coordinates, one loop per loop, the angle followed
 /// continuously round each so a seam used twice closes it. `None` (the wall's shape is not
 /// read) for an edge that is neither along the axis, round it, nor a plane's cut across it,
@@ -428,7 +423,7 @@ fn read_loop(
         };
         let (pa, pb) = (u.start().point(), u.end().point());
         let at = angle(w, pa);
-        let start = running.map_or(at, |t| t + wrapped(at - t));
+        let start = running.map_or(at, |t| t + wrap_angle(at - t));
         let mut wave = None;
         let sweep = match curve {
             Curve::Line(_) => {
@@ -458,7 +453,7 @@ fn read_loop(
                 for k in 1..=SWEEP_STEPS {
                     let t = t0 + (t1 - t0) * f64::from(k) / f64::from(SWEEP_STEPS);
                     let a = angle(w, curve.point(t));
-                    sum += wrapped(a - prev);
+                    sum += wrap_angle(a - prev);
                     prev = a;
                 }
                 match u.sense() {
@@ -572,14 +567,7 @@ pub(super) fn lies(
     pay(count(loops) + region.outer().segments().len() as u64)?;
     let (face, own) = (extent(loops), [0, 1].map(|w| laid.region_extent(region, w)));
     let [across, up] = own;
-    // The laying keeps lengths, so no number it adds up is past this.
-    let far = own
-        .iter()
-        .flat_map(|&(lo, hi)| [lo, hi])
-        .fold(0.0, |m: f64, v| m.max(v.abs()))
-        + laid.at.length();
-    // `far` is not finite for a curve with no box.
-    if !far.is_finite() || ROUNDINGS * f64::EPSILON * far > tol {
+    if !readable(own, laid, tol) {
         return Ok(Lies::Unknown);
     }
     if up.0 > face.1.1 + tol || up.1 < face.1.0 - tol {
@@ -603,6 +591,19 @@ pub(super) fn lies(
         }
     }
     Ok(Lies::Unknown)
+}
+
+/// Whether a profile of the extents `own`, laid by `laid`, can be moved by whole turns and read to `tol`:
+/// its place is no number too large for that.
+pub(super) fn readable(own: [(f64, f64); 2], laid: &Laid, tol: f64) -> bool {
+    // The laying keeps lengths, so no number it adds up is past this.
+    let far = own
+        .iter()
+        .flat_map(|&(lo, hi)| [lo, hi])
+        .fold(0.0, |m: f64, v| m.max(v.abs()))
+        + laid.at.length();
+    // `far` is not finite for a curve with no box.
+    far.is_finite() && ROUNDINGS * f64::EPSILON * far <= tol
 }
 
 /// The first and the last whole turn, `turn` long, that can bring `region` within `tol` of `face`, both

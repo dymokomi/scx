@@ -56,10 +56,13 @@
 //! and the end is not trimmed over it.
 
 mod given_up;
+mod used_up;
+
+pub(crate) use used_up::used_up;
 
 use scx_brep::{Brep, Edge, EdgeId, EdgeShape, Face, FaceId, Vertex, VertexId};
 use scx_curve::{Curve, CurveError, Inversion, Line};
-use scx_num::budget::{Budget, Exhausted, Stop};
+use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
@@ -71,7 +74,7 @@ use scx_surface::{CurveSurfaceHit, Surface, SurfaceError, intersect_curve};
 
 use crate::apart::Open;
 use crate::chain::read;
-use crate::geom::{bounds, exact_net, padded, padded_in_period};
+use crate::geom::{exact_net, padded, padded_in_period};
 use crate::{
     Bend, BlendAsk, BlendFace, Chamfer, CornerKind, FaceEnd, GeomError, InsertError, Overflow,
     Plan, Rib, Size, TraceError,
@@ -503,7 +506,7 @@ impl<'a> At<'a> {
             b
         } else {
             let uv = [o.min(), o.mid(), o.max()].map(|t| rib.on_blend().point(t));
-            padded_in_period(blend.surface(), &bounds(&uv)?)?
+            padded_in_period(blend.surface(), &Extent2d::hull(uv)?)?
         };
         Some(Self {
             body,
@@ -636,23 +639,19 @@ impl<'a> At<'a> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<bool, InsertError> {
-        let capped = budget.remaining() >= WORK;
-        let mut share = Budget::new(WORK.min(budget.remaining()));
+        // the pair's own units are the same whatever is left, so its answer is too (row PF13345)
+        let mut share = budget.part(WORK);
         let met = self.meets_within(curve, interval, own, &mut share, stop);
-        budget.charge(share.used())?;
+        budget.charge(share.charged().min(WORK))?;
         match met {
             Ok(met) => Ok(met),
             Err(Unsettled::Stopped) => Err(InsertError::Stopped),
-            // the caller's budget ran out, not the pair's own units
-            Err(Unsettled::Spent(x) | Unsettled::Touch(Some(x))) if !capped => {
-                Err(InsertError::Exhausted(x))
-            }
             // noted: met is the safe side for an end, but no proof
-            Err(Unsettled::Touch(_)) => {
+            Err(Unsettled::Touch) => {
                 self.undecided = true;
                 Ok(true)
             }
-            Err(Unsettled::Spent(_) | Unsettled::Crossing) => {
+            Err(Unsettled::Spent | Unsettled::Crossing) => {
                 self.undecided = true;
                 Ok(false)
             }
@@ -739,8 +738,7 @@ impl<'a> At<'a> {
             stop,
         ) {
             Ok(at) => at,
-            Err(Open::Undecided) => return Err(Unsettled::Touch(None)),
-            Err(Open::Exhausted(x)) => return Err(Unsettled::Touch(Some(x))),
+            Err(Open::Undecided | Open::Exhausted(_)) => return Err(Unsettled::Touch),
             Err(Open::Stopped) => return Err(Unsettled::Stopped),
         };
         let none = at.is_empty();
@@ -790,9 +788,9 @@ enum Unsettled {
     Crossing,
     /// A touch stands on the rib, and the crossings it is made of are not told apart: undecided, or
     /// the units given ran out on the way.
-    Touch(Option<Exhausted>),
+    Touch,
     /// The units given ran out.
-    Spent(Exhausted),
+    Spent,
     Stopped,
 }
 
@@ -800,7 +798,7 @@ impl From<SurfaceError> for Unsettled {
     fn from(e: SurfaceError) -> Self {
         match e {
             SurfaceError::Stopped => Self::Stopped,
-            SurfaceError::Exhausted(x) => Self::Spent(x),
+            SurfaceError::Exhausted(_) => Self::Spent,
             _ => Self::Crossing,
         }
     }
@@ -810,7 +808,7 @@ impl From<CurveError> for Unsettled {
     fn from(e: CurveError) -> Self {
         match e {
             CurveError::Stopped => Self::Stopped,
-            CurveError::Exhausted(x) => Self::Spent(x),
+            CurveError::Exhausted(_) => Self::Spent,
             _ => Self::Crossing,
         }
     }
@@ -853,7 +851,7 @@ mod tests {
             standoff: None,
             corner: None,
         };
-        let ask = |surface: &Surface, units: u64| {
+        let ask = |curve: &Curve, surface: &Surface, units: u64| {
             let mut at = At {
                 body: &body,
                 edge: body.edges().next().unwrap().id(),
@@ -870,23 +868,34 @@ mod tests {
                 res: Resolution::default(),
             };
             let mut budget = Budget::new(units);
-            let got = at.meets(&line, &over, false, &mut budget, &Stop::new());
+            let got = at.meets(curve, &over, false, &mut budget, &Stop::new());
             (got, at.undecided, budget.used())
         };
-        let (met, undecided, units) = ask(&round, 1 << 30);
+        let (met, undecided, units) = ask(&line, &round, 1 << 30);
         assert!(met.unwrap() && !undecided && units < WORK, "{units}");
         for short in 0..units {
-            let (got, undecided, _) = ask(&round, short);
+            let (got, undecided, _) = ask(&line, &round, short);
             assert!(
                 matches!(got, Err(InsertError::Exhausted(_))) && !undecided,
                 "{short} of {units}: {got:?}"
             );
         }
-        // on the net the fine search takes more than a pair has: the touch stands, noted, but for a
-        // caller with less
-        let (met, undecided, units) = ask(&net, 1 << 30);
+        // The net can now finish the fine search within a pair's share.
+        // In either case the caller must hear about a shorter budget.
+        let (met, undecided, units) = ask(&line, &net, 1 << 30);
+        assert!(met.unwrap());
+        assert_eq!(undecided, units >= WORK);
+        let (got, undecided, _) = ask(&line, &net, units.min(WORK) - 1);
+        assert!(matches!(got, Err(InsertError::Exhausted(_))) && !undecided);
+
+        // A shallower graze needs more subdivision to separate the two roots.
+        // Retain a real touch that uses up the pair's share even on a faster net.
+        let shallow = Line::new(Point3::new(3.0 - 1e-10, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0))
+            .unwrap()
+            .into();
+        let (met, undecided, units) = ask(&shallow, &net, 1 << 30);
         assert!(met.unwrap() && undecided && units >= WORK, "{units}");
-        let (got, undecided, _) = ask(&net, WORK - 1);
+        let (got, undecided, _) = ask(&shallow, &net, WORK - 1);
         assert!(matches!(got, Err(InsertError::Exhausted(_))) && !undecided);
     }
 }

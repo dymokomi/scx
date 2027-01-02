@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scx_blend::{
     BlendAsk, BlendOptions, Chamfer, ChamfersMeet, CornerChoice, EdgeLaw, EdgeOverflow,
-    MixedChamfers, SetBack, Size, WallFoot, blend_with,
+    MixedChamfers, RimCorner, SetBack, Size, WallFoot, blend_with,
 };
 use scx_boolean::{BooleanOp, boolean_marked};
 use scx_brep::op::{Cx, Done, NoTrace, Scratch, Settings, Warning, WarningKind};
@@ -698,6 +698,9 @@ fn selected(case: &Case, i: usize, m: &Made, sel: &Edges) -> Result<Vec<EdgeId>,
         Edges::At { ref points } => {
             crate::hollow::edges_at(&m.body, points).map_err(|name| lab_refusal(i, name))?
         }
+        Edges::Outline { ref points } => {
+            crate::hollow::outline_at(&m.body, points).map_err(|name| lab_refusal(i, name))?
+        }
         Edges::LoftSeams { of } => loft_seams(case, m, of),
         Edges::Swept { of, part, at } => {
             swept_edges(case, m, of, part, at).map_err(|name| lab_refusal(i, name))?
@@ -1038,6 +1041,7 @@ fn build(case: &Case, i: usize, built: &Built, cx: &mut Cx<'_>) -> Result<Made, 
                 },
                 // as a new design asks it, and as solidcore builds it (row PF7424)
                 mixed_chamfers: MixedChamfers::Flat,
+                rim_corner: RimCorner::Ball,
                 chamfers_meet: if *one_plane {
                     ChamfersMeet::OnePlane
                 } else {

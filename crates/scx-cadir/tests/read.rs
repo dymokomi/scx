@@ -29,8 +29,9 @@ use scx_cadir::{
 };
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::budget::Stop;
+use scx_num::error::ErrorKind;
 use scx_num::vector3d::Point3;
-use scx_step::{BuildError, SolidOrSheet};
+use scx_step::{BuildError, Note, SolidOrSheet};
 
 fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let (doc, settings, stop) = (Document::default(), Settings::new(), Stop::new());
@@ -758,6 +759,17 @@ fn a_long_chain_of_placements_is_followed_without_recursion() {
     let (out, refused) = only(&r);
     assert!(refused.is_empty(), "{refused:?}");
     assert!((volume(&out.as_ref().unwrap().body) - 1.0).abs() < 1e-12);
+
+    // The chain is paid from the region's budget: one that does not reach its end is no reason to
+    // refuse the face and to read the rest as a sheet.
+    let (doc, settings) = (Document::default(), Settings::new().with_budget(n / 2));
+    let (mut scratch, stop) = (Scratch::default(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let r = read(&m, Gaps::Closing, &mut cx).unwrap();
+    let (out, refused) = only(&r);
+    assert!(refused.is_empty(), "{refused:?}");
+    let why = out.as_ref().expect_err("half of the chain").kind();
+    assert_eq!(why, ErrorKind::Exhausted);
 }
 
 /// The tetrahedron (0,0,0), (1,0,0), (0,1,0), (0,0,1) with its apex split in two at `gap` mm
@@ -971,6 +983,109 @@ fn box_with_a_weighted_edge(weights: Option<Vec<f64>>) -> Model {
     m
 }
 
+/// A plate 1 x 1 whose bottom and top lie 0.027 off their edges, within a fiftieth of its size, as in
+/// a STEP import (#3236): 1 thick it is a solid, each of the eight edges named. 0.05 thick the
+/// edges, each as wide as its gap, run into each other: it is refused as written, and closing gaps
+/// never makes it a solid.
+#[test]
+fn a_solid_with_wide_gaps_comes_in_only_where_its_check_is_clean() {
+    for (thick, built) in [(1.0, true), (0.05, false)] {
+        let points: Vec<[f64; 3]> = (0..8)
+            .map(|i| {
+                let [x, y, z] = [i & 1, (i >> 1) & 1, (i >> 2) & 1].map(|k| k as f64);
+                [x, y, z * thick]
+            })
+            .collect();
+        let mut m = polyhedron(LengthUnit::Millimetre, &points, &CUBE_FACES);
+        for (k, off) in [(0, -0.027), (1, 0.027)] {
+            let SurfaceCarrier::Plane { frame } = &mut m.surfaces[k].carrier else {
+                panic!("a plane");
+            };
+            frame.origin[2] += off;
+        }
+        for gaps in [Gaps::AsWritten, Gaps::Closing] {
+            let r = read_model(&m, gaps);
+            let out = only(&r).0;
+            if built {
+                let l = out.as_ref().unwrap();
+                assert_eq!(l.kind, SolidOrSheet::Solid);
+                assert!(l.findings.is_clean(), "{:?}", l.findings);
+                let wide = |n: &&Note| matches!(n, Note::WideGap { .. });
+                assert_eq!(l.notes.iter().filter(wide).count(), 8);
+            } else if gaps == Gaps::AsWritten {
+                assert!(
+                    matches!(
+                        out,
+                        Err(Cause::Build(BuildError::GapPastBody {
+                            blocked: Some(_),
+                            ..
+                        }))
+                    ),
+                    "{out:?}"
+                );
+            } else {
+                assert!(
+                    out.as_ref().map_or(true, |l| l.kind == SolidOrSheet::Sheet),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Reading a region is one budget, booked once: the faces, every build, the sewing and the check. A
+/// grant too small ends the region as out of budget, whichever step it ends in, and never as the open
+/// surface that `Gaps::Closing` makes of a region refused for its shape; the stop ends it as stopped.
+#[test]
+fn a_region_out_of_budget_or_stopped_is_no_open_surface() {
+    let points: Vec<[f64; 3]> = (0..8)
+        .map(|i| [i & 1, (i >> 1) & 1, (i >> 2) & 1].map(f64::from))
+        .collect();
+    let mut m = polyhedron(LengthUnit::Millimetre, &points, &CUBE_FACES);
+    for (k, off) in [(0, -0.027), (1, 0.027)] {
+        let SurfaceCarrier::Plane { frame } = &mut m.surfaces[k].carrier else {
+            panic!("a plane");
+        };
+        frame.origin[2] += off;
+    }
+    // The outcome of the one region on `limit` units, and what was booked.
+    let on = |gaps, limit: u64, stop: &Stop| {
+        let (doc, settings) = (Document::default(), Settings::new().with_budget(limit));
+        let mut scratch = Scratch::default();
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, stop, &NoTrace);
+        let r = read(&m, gaps, &mut cx).unwrap();
+        let made = match &only(&r).0 {
+            Ok(l) => Ok((l.kind, l.findings.is_clean())),
+            Err(why) => Err(why.kind()),
+        };
+        (made, scratch.charged())
+    };
+    let solid = Ok((SolidOrSheet::Solid, true));
+    for gaps in [Gaps::AsWritten, Gaps::Closing] {
+        let (made, all) = on(gaps, 1 << 24, &Stop::new());
+        assert_eq!(made, solid);
+        let (mut limit, mut short) = (1, 0);
+        while limit <= 1 << 14 {
+            let (made, booked) = on(gaps, limit, &Stop::new());
+            if made == solid {
+                assert!(booked <= limit, "{gaps:?} {limit}: {booked}");
+            } else {
+                assert_eq!(made, Err(ErrorKind::Exhausted), "{gaps:?} {limit}");
+                assert!(booked > 0, "{gaps:?} {limit}");
+                short += 1;
+            }
+            // Less than the whole work never makes the body.
+            assert!(limit >= all || made != solid, "{gaps:?} {limit} of {all}");
+            limit += 1 + limit / 8;
+        }
+        assert!(short > 10, "{gaps:?}: {short}");
+        let stop = Stop::new();
+        stop.set();
+        let (made, _) = on(gaps, 1 << 24, &stop);
+        assert_eq!(made, Err(ErrorKind::Cancelled), "{gaps:?}");
+    }
+}
+
 /// A two-point degree-1 NURBS edge is its straight segment for any positive weights (PF1781):
 /// with weights 1e20 and 1 the box reads as a solid of volume 6000 at once (on main it took
 /// 1.7 s and left the region unbuilt, its volume sign undecided), as with no weights, one
@@ -1005,50 +1120,6 @@ fn a_two_point_degree_one_edge_is_its_segment_whatever_the_weights() {
             "{weights:?}"
         );
     }
-}
-
-/// What the model can say and this reader cannot take yet (PF10818) refuses its face by the name
-/// of what it is, and is not read as something less: the net of a line, circle or ellipse, and a
-/// pcurve of points multiplied by their weights.
-#[test]
-fn a_form_and_a_weighted_pcurve_are_refused_by_name() {
-    let refused = |m: &Model| {
-        let r = read_model(m, Gaps::Closing);
-        let (_, refused) = only(&r);
-        assert!(!refused.is_empty());
-        refused.iter().map(|f| f.cause.clone()).collect::<Vec<_>>()
-    };
-    let cause = |kind, id: &str, name: &str| Cause::Unsupported {
-        kind,
-        id: id.into(),
-        name: name.into(),
-    };
-    let mut m = box_with_a_weighted_edge(None);
-    let n = m.curves.last_mut().unwrap();
-    let CurveCarrier::Nurbs(net) = n.carrier.clone() else {
-        panic!("not a NURBS curve");
-    };
-    n.carrier = CurveCarrier::Form(Box::new(scx_cadir::definition::CurveForm {
-        exact: "line".into(),
-        net,
-        weighted: false,
-        within: None,
-    }));
-    let form = cause(Kind::Curve, "n", "NURBS form of a line, circle or ellipse");
-    assert!(refused(&m).iter().all(|c| *c == form));
-
-    let mut m = box_with_a_weighted_edge(None);
-    let id = m.coedges[0].id.clone();
-    m.coedges[0].pcurve = Some(scx_cadir::Pcurve::NurbsWeighted(scx_cadir::NurbsPcurve {
-        degree: 1,
-        knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![[0.0, 0.0], [2.0, 0.0]],
-        weights: Some(vec![1.0, 2.0]),
-    }));
-    assert_eq!(
-        refused(&m),
-        [cause(Kind::Coedge, &id, "NURBS pcurve of weighted points")]
-    );
 }
 
 /// The box of [`box_with_a_weighted_edge`] with that edge the rational quadratic through

@@ -538,6 +538,7 @@ fn screwed(
 ) -> Result<Made<ScrewFaces>, MakeError> {
     let doc = cx.doc;
     cx.stop.check()?;
+    region.stands_unrounded()?;
     let zone = doc.resolution().zone().mm();
     let k = axis.unit()?;
     let n = *plane.z();
@@ -550,6 +551,9 @@ fn screwed(
         let frame =
             Frame::new(axis.origin, n, k.cross(n)).ok_or(MakeError::Defect(Defect::PlaneFrame))?;
         let moved = moved_region(region, plane, &frame)?;
+        moved
+            .stands_unrounded()
+            .map_err(|e| given_error(e.into(), region))?;
         let mut made =
             build(&moved, &frame, None, motion, cx).map_err(|e| given_error(e, region))?;
         given_walls(&mut made.faces.walls, region);
@@ -1176,16 +1180,7 @@ fn clearance(
 /// any other kind.
 fn plane_distance(s: &Segment, q: Point2) -> Option<f64> {
     match *s {
-        Segment::Line { start, end } => {
-            let d = end - start;
-            let len2 = d.x * d.x + d.y * d.y;
-            let t = if len2 > 0.0 {
-                (((q - start).x * d.x + (q - start).y * d.y) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            Some(dist(q, start + d * t))
-        }
+        Segment::Line { start, end } => Some(scx_num::line::distance_to_segment_2d(q, start, end)),
         Segment::Arc {
             centre,
             start,

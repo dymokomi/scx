@@ -127,7 +127,8 @@ pub enum TaperUnsupported {
     },
     /// The walls of a corner [`Corner::Extend`](scx_planar::Corner::Extend) continues
     /// part below the span's end: there they no longer meet, and the rule has nothing to
-    /// fill the gap with.
+    /// fill the gap with. Or corners out of one point stand at the end nearer to each other
+    /// than the resolution, and no one corner stands for them all.
     CornerParts {
         /// The height above the span's start.
         at: Length,
@@ -149,8 +150,7 @@ pub enum TaperUnsupported {
         between: [SegmentRef; 2],
     },
     /// Walls meet below the span's end and the section at that height makes no regions to
-    /// go on from ([`PastError`]): a hole touching the outer loop at a point, which no
-    /// region holds, or a meet the arrangement cannot settle.
+    /// go on from ([`PastError`]): a meet the arrangement cannot settle.
     Past {
         /// The event's height above the span's start.
         at: Length,
@@ -261,6 +261,8 @@ impl TaperError {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Refused(_) => ErrorKind::Refused,
+            // the cause's own: the work may have run out, whatever the outline
+            Self::Unsupported(TaperUnsupported::Past { why, .. }) => why.kind(),
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::Defect(_) => ErrorKind::Defect,
             Self::Full(_) => ErrorKind::Exhausted,
@@ -430,6 +432,36 @@ impl scx_brep::Located for TaperUnsupported {
             | Self::WallsMeet { point, .. }
             | Self::Past { point, .. } => point.loci(),
             Self::GeneralCurve { .. } | Self::Seam { .. } | Self::Undecided { .. } => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scx_num::budget::Exhausted;
+    use scx_planar::RegionBooleanError;
+
+    use super::*;
+
+    /// Where walls meet and no section goes on, the error has the kind of its cause: pieces that do
+    /// not close are a defect, and not an outline that is not supported.
+    #[test]
+    fn walls_that_meet_with_no_section_above_have_the_kind_of_the_cause() {
+        for (cause, kind) in [
+            (RegionBooleanError::Undecided, ErrorKind::Unsupported),
+            (
+                RegionBooleanError::Exhausted(Exhausted { limit: 3 }),
+                ErrorKind::Exhausted,
+            ),
+            (RegionBooleanError::Stopped, ErrorKind::Cancelled),
+            (RegionBooleanError::Defect, ErrorKind::Defect),
+        ] {
+            let e = TaperError::Unsupported(TaperUnsupported::Past {
+                at: Length::from_mm(1.0),
+                point: Point3::ORIGIN,
+                why: PastError::Arrangement(cause),
+            });
+            assert_eq!(e.kind(), kind, "{cause:?}");
         }
     }
 }

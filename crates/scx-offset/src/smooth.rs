@@ -15,10 +15,13 @@
 //! normal, read from one of its faces. A line whose `w` is one vector is that line moved by
 //! it; a circle whose `w` is `a z + b ρ(t)` (`z` its axis, `ρ(t)` the way out from its
 //! centre) with `a` and `b` constant is the circle of radius `R + b` about the centre moved by
-//! `a z`. Both keep the edge's parameter. Any other edge, or one whose offset does not lie on
-//! both its faces' new surfaces at [`SAMPLES`] points to the zone, is not carried, and the
-//! body falls through to the face-by-face join unchanged. That two far parts of the offset do
-//! not meet is the executive's gate.
+//! `a z`. Both keep the edge's parameter. Any other edge (issue #1252: a ring cut by a plane beside
+//! its axis) keeps its pcurves: its image is fitted to the new surface at the pcurve within the
+//! approximation tolerance, proved within the resolution on both faces and recorded so
+//! (`crate::spline_rim::kept_image`). An edge with no such image, or whose offset does not lie on
+//! both its faces' new surfaces at [`SAMPLES`] points to the zone, is not carried, and the body
+//! falls through to the face-by-face join unchanged. That two far parts of the offset do not meet
+//! is the executive's gate.
 //!
 //! **Tangent edges on nets** (row `PF81`). The same carry, edge by edge, serves the
 //! face-by-face join where a net meets a face at a tangent edge (a shelled spline prism's
@@ -67,6 +70,7 @@ use scx_surface::{Aim, Surface, UvMap, curve_surface_gap, pcurve_edge_gap};
 
 use crate::error::OffsetError;
 use crate::faces::offsets_by;
+use crate::spline_rim::{CarriedEdge, Kept, kept_image};
 use crate::surface::offset_over;
 
 /// Points read along each edge to check it on its faces' new surfaces.
@@ -88,11 +92,26 @@ fn one_image(by: f64, tol: f64) -> f64 {
 /// Whether two faces' moves `wa` and `wb` at one station of their edge (each its distance
 /// times its outward unit normal) are a near-tangent carry (module docs, row `PF2212`): the
 /// same distance, to `tol`, along normals within [`TANGENT_SECTOR`] of each other. Moves
-/// alike to `tol` are one too. The margins and [`moved_edges`] read the same test.
+/// alike to `tol` are one too. The margins and [`moved_edges`] read the same test. It answers
+/// alike for both orders of the two: the shorter move measures the angle.
 pub(crate) fn near_tangent(wa: Vec3, wb: Vec3, tol: f64) -> bool {
     let (la, lb) = (wa.length(), wb.length());
     let chord = 2.0 * scx_num::fmath::sin(0.5 * TANGENT_SECTOR);
-    (wa - wb).length() <= tol || ((la - lb).abs() <= tol && (wa - wb).length() <= chord * la)
+    (wa - wb).length() <= tol
+        || ((la - lb).abs() <= tol && (wa - wb).length() <= chord * la.min(lb))
+}
+
+/// Whether two faces asked the distances `by` along their natural normals move by one distance.
+pub(crate) fn one_distance([a, b]: [f64; 2]) -> bool {
+    a.abs().total_cmp(&b.abs()).is_eq()
+}
+
+/// Whether two faces asked one distance `by` ([`one_distance`]) move by it, `wa` and `wb`, along
+/// normals within [`TANGENT_SECTOR`] of each other, however far they move (row `PF12044`).
+/// Two distances are never such a pair.
+pub(crate) fn same_sector(wa: Vec3, wb: Vec3, by: [f64; 2]) -> bool {
+    let chord = 2.0 * scx_num::fmath::sin(0.5 * TANGENT_SECTOR);
+    one_distance(by) && (wa - wb).length() <= chord * by[0].abs()
 }
 
 /// Whether the edge `curve` between faces on `a` and `b` is a spline between two nets (row
@@ -134,7 +153,7 @@ pub(crate) struct Carried {
 ///
 /// # Errors
 ///
-/// [`OffsetError::Stopped`].
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`].
 pub(crate) fn carry(
     body: &Brep,
     asks: &[(FaceId, Length)],
@@ -164,6 +183,10 @@ pub(crate) fn carry(
         )
     }) else {
         stop.check().map_err(|_| OffsetError::Stopped)?;
+        cx.scratch.note_unreported(budget.used());
+        if budget.used() > budget.limit() {
+            return Err(OffsetError::Exhausted);
+        }
         return Ok(None);
     };
     // Each face's new surface, its uv map and its distance along its natural normal.
@@ -171,7 +194,7 @@ pub(crate) fn carry(
         .into_iter()
         .map(|(f, _, along, o)| (f, (o.surface, o.map, along.mm())))
         .collect();
-    let mut edges: BTreeMap<EdgeId, EdgeShape> = BTreeMap::new();
+    let mut edges: BTreeMap<EdgeId, CarriedEdge> = BTreeMap::new();
     let mut ends: BTreeMap<VertexId, Point3> = BTreeMap::new();
     for edge in body.edges() {
         let EdgeShape::Curve { curve, interval } = edge.shape() else {
@@ -193,18 +216,32 @@ pub(crate) fn carry(
             Some(old.normal(pc.point(t), [Approach::Above; 2])?.as_vec() * *along)
         };
         let ts = samples(*interval);
-        let Some(moved) = moved_curve(curve, &ts, &w, tol) else {
-            return Ok(None);
-        };
+        let mut on: Vec<Kept<'_>> = Vec::with_capacity(uses.len());
         for u in &uses {
             let (UseGeom::Pcurve { curve: pc, .. }, Some((s, map, _))) =
                 (u.geom(), new.get(&u.face().id()))
             else {
                 return Ok(None);
             };
+            let Some(pc) = map.carried(pc) else {
+                return Ok(None);
+            };
+            on.push((s, pc));
+        }
+        let (moved, held) = if let Some(moved) = moved_curve(curve, &ts, &w, tol) {
+            (moved, edge.geometry().accuracy.clone())
+        } else {
+            let made = kept_image(&on, *interval, (aim, tol), (&mut budget, stop));
+            let Ok(Some(made)) = made else {
+                cx.scratch.note_unreported(budget.used());
+                return made.map(|_| None);
+            };
+            (made.curve, made.bound)
+        };
+        for (s, pc) in &on {
             if ts
                 .iter()
-                .any(|&t| (s.point(map.apply(pc.point(t))) - moved.point(t)).length() > tol)
+                .any(|&t| (s.point(pc.point(t)) - moved.point(t)).length() > tol)
             {
                 return Ok(None);
             }
@@ -218,13 +255,11 @@ pub(crate) fn carry(
         {
             return Ok(None);
         }
-        edges.insert(
-            edge.id(),
-            EdgeShape::Curve {
-                curve: moved,
-                interval: *interval,
-            },
-        );
+        let shape = EdgeShape::Curve {
+            curve: moved,
+            interval: *interval,
+        };
+        edges.insert(edge.id(), CarriedEdge { shape, held });
     }
     let mut edit = body.edit();
     for (f, (s, map, _)) in new {
@@ -247,11 +282,11 @@ pub(crate) fn carry(
             }
         }
     }
-    for (e, shape) in edges {
+    for (e, carried) in edges {
         let Some(rec) = edit.edge_mut(e) else {
             return Ok(None);
         };
-        rec.shape = shape;
+        carried.put(rec);
     }
     for (v, p) in ends {
         let Some(rec) = edit.vertex_mut(v) else {
@@ -971,18 +1006,6 @@ fn on_knots(c: &NurbsCurve<3>, to: impl Fn(f64) -> f64) -> Option<NurbsCurve<3>>
     .ok()
 }
 
-/// `c` over `over`, a part of its domain or all of it.
-fn cut_to(c: &NurbsCurve<3>, over: Extent1d) -> Option<NurbsCurve<3>> {
-    let mut c = c.clone();
-    if over.min() > c.domain().min() {
-        c = c.split(over.min()).ok()?.1;
-    }
-    if over.max() < c.domain().max() {
-        c = c.split(over.max()).ok()?.0;
-    }
-    Some(c)
-}
-
 /// The image of an edge that two pieces of one revolution share, both of them
 /// moved, with its record (row `PF7043`): a net's own row at the edge's turn. Each side's net is
 /// its face's offset at the same `uv` and its pcurve a line along the meridians, so at every
@@ -1016,7 +1039,7 @@ fn moved_meridian(
     // the bound recorded is past the gap by at most this
     let aim = Aim::Width(tol / 64.0);
     sides.iter().find_map(|from| {
-        let image = Curve::Nurbs(Arc::new(cut_to(&from.row, over)?));
+        let image = Curve::Nurbs(Arc::new(from.row.trimmed(over).ok()?));
         let mut bound = 0.0_f64;
         for on in sides {
             let gap = pcurve_edge_gap(on.new, on.pcurve, &image, &over, aim, budget, stop).ok()?;

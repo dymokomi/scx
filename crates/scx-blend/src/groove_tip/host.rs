@@ -223,11 +223,11 @@ pub(super) fn option_f(
             match round {
                 Ok(true) => None,
                 Ok(false) => {
-                    cx.scratch.note_charged(budget.used());
+                    cx.scratch.note_charged(budget.uncounted());
                     return Ok(None);
                 }
                 Err(e) => {
-                    cx.scratch.note_unreported(budget.used());
+                    cx.scratch.note_unreported(budget.uncounted());
                     return Err(e);
                 }
             }
@@ -313,6 +313,7 @@ pub(super) fn option_f(
         for f in done.body.faces() {
             if let Some((_, blend)) = surfaces.iter().find(|(s, _)| s == f.surface()) {
                 made.push(MadeFace {
+                    wedge: None,
                     face: f.id(),
                     edge,
                     chain: 0,
@@ -490,6 +491,7 @@ impl Slit<'_> {
             // the blend's own chamfer of the wall's whole rim (row PF6269 holds its setbacks)
             let chamfered = cx.metered(budget, |cx| {
                 crate::insert::step_within(&alone, &[whole], &keeping_creases(opts, host), cx)
+                    .map_err(|e| e.end_on_part_of(rim))
             })?;
             if !holds(host, (t0, axis), &chamfered.made, s, zone) {
                 return Err(refused(GrooveTipError::NotHeld, tip, cx));
@@ -631,6 +633,7 @@ impl Slit<'_> {
                     &keeping_creases(opts, host),
                     cx,
                 )
+                .map_err(|e| e.end_on_part_of(rim))
             })?;
             if !holds(host, wall.plane(), &chamfered.made, s, zone) {
                 return Err(refused(GrooveTipError::NotHeld, tip, cx));

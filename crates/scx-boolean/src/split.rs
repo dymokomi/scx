@@ -18,27 +18,36 @@
 //! - **A sheet** has no material, so its cells do not tell its sides apart. Its faces are
 //!   turned to agree with the face `facing` across the edges two of them share, and each wall
 //!   piece's region on its front side is in front of the sheet where its sheet face agrees
-//!   with `facing`, behind it where it is turned. A sheet that leaves a region of the body
-//!   with no wall piece on it, or one region on both sides, does not divide the body
+//!   with `facing`, behind it where it is turned. A region with no wall piece on it is a part of
+//!   the body the sheet does not reach: it has no side, and is given apart ([`Sides::clear`]). A
+//!   sheet that reaches no part, or has one region on both sides, does not divide the body
 //!   ([`SplitRefusal::DoesNotDivide`]).
 //!
 //! The body is operand 0 of the result's lineage, the tool operand 1.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use scx_bodyq::{PointClass, classify_point};
 use scx_brep::op::{Cx, Done, Outcome, Report};
-use scx_brep::{Brep, Changes, Document, Entity, FaceId, FaceSide, Operand, Origin, RegionId};
-use scx_num::budget::Budget;
+use scx_brep::{
+    Brep, Changes, Document, EdgeId, EdgeShape, EdgeUse, Entity, Face, FaceId, FaceSide, Loop,
+    Operand, Origin, Region, RegionId, Use, UseGeom,
+};
+use scx_num::budget::{Budget, Stop};
 use scx_num::vector3d::Vec3;
-use scx_surface::{Plane, Surface, SurfaceKind};
+use scx_surface::one_to_one::Halted;
+use scx_surface::{Carried, CarryError, NotCarried, Plane, Surface, SurfaceKind, carry_across};
 
-use crate::boolean::{NoItems, meet, same_document};
+use crate::boolean::{Meet, NoItems, meet, on_rest, same_document};
 use crate::build::{Built, build};
 use crate::cells::{Faces, Labels, Membership, Rule};
+use crate::classify::Class;
 use crate::error::{BooleanDefect, BooleanError, BooleanRefusal, BooleanUnsupported};
-use crate::geom::Operands;
+use crate::geom::{Operands, Side, pay};
 use crate::given::Incidences;
+use crate::interference::query;
+use crate::touching::Apart;
 use crate::{iso_tool, quadric, section};
 
 /// What a body is cut by.
@@ -57,7 +66,8 @@ pub enum Tool<'a> {
     },
 }
 
-/// A body split in two: one body holding both sides, each side's regions listed.
+/// A body split in two: one body holding both sides, each side's regions listed, and the
+/// regions a sheet left as they were. Every solid region of the body is in one of the three lists.
 #[derive(Debug, Clone)]
 pub struct Sides {
     /// The body, its solid regions the two sides with the tool's pieces between them as
@@ -67,6 +77,27 @@ pub struct Sides {
     pub front: Vec<RegionId>,
     /// The regions behind it, ascending.
     pub back: Vec<RegionId>,
+    /// The parts of the body that a sheet does not reach, or only touches from outside, ascending:
+    /// a sheet ends, so they are on neither side of it. Each is here once and nowhere else, so a
+    /// caller that reads only `front` and `back` loses them ([`Sides::all_on_a_side`]). A NURBS or
+    /// procedural surface is split by as a sheet is. Empty after a split by a plane or a quadric,
+    /// which have every part on a side.
+    pub clear: Vec<RegionId>,
+}
+
+impl Sides {
+    /// For a caller that needs every part of the body in front of the tool or behind it.
+    ///
+    /// # Errors
+    ///
+    /// [`SplitRefusal::DoesNotDivide`] where a part is on neither side ([`Sides::clear`]).
+    pub const fn all_on_a_side(&self) -> Result<(), BooleanError> {
+        if self.clear.is_empty() {
+            Ok(())
+        } else {
+            Err(refused(SplitRefusal::DoesNotDivide))
+        }
+    }
 }
 
 impl Outcome for Sides {
@@ -102,10 +133,14 @@ pub enum SplitRefusal {
     /// turned both ways, or not reached across edges two faces share) where it cuts the
     /// body: the face named.
     Unoriented(FaceId),
-    /// The sheet does not divide the body: a region of the result has no piece of the
-    /// sheet on its boundary (the sheet misses it, or ends inside it), or has the sheet's
-    /// front on one piece and its back on another.
+    /// The sheet does not divide the body: no region of the result has a piece of the sheet on
+    /// its boundary (the sheet misses the body), or one has the sheet's front on one piece and its
+    /// back on another (the sheet ends inside it). [`Sides::all_on_a_side`] gives it too, where a
+    /// part is on neither side.
     DoesNotDivide,
+    /// [`split_carried`]: the surface cannot be carried on across the body's box, for the reason
+    /// named.
+    NotCarried(NotCarried),
     /// [`split_faces`](crate::split_faces) was asked no face.
     NoFaces,
     /// [`split_faces`](crate::split_faces) was given no tool.
@@ -167,13 +202,14 @@ const fn defect() -> BooleanError {
 
 /// `body` split by `tool`, built in `body.edit()` (75 §2.6): the regions in front of the
 /// tool and behind it, in one body, the tool's pieces inside the body walls between them.
-/// A plane that misses the body leaves it whole on one side and nothing on the other.
+/// A plane that misses the body leaves it whole on one side and nothing on the other. The parts
+/// of the body a sheet does not reach are on neither side, but in [`Sides::clear`].
 ///
 /// # Errors
 ///
 /// - [`SplitRefusal`] (as [`BooleanRefusal::Split`]): a body that is not solids, a tool
 ///   sheet that is not a sheet or lacks `facing`, a sheet that cannot be turned to agree
-///   with `facing` where it cuts, or that does not divide the body.
+///   with `facing` where it cuts, or that divides no part of the body, or ends inside one.
 /// - [`SplitUnsupported`] (as [`BooleanUnsupported::Split`]): a NURBS or procedural surface
 ///   whose sheet is not written ([`SplitUnsupported::Surface`]).
 /// - [`BooleanRefusal::OtherDocument`] for an operand of another resolution than
@@ -181,28 +217,313 @@ const fn defect() -> BooleanError {
 /// - As [`combine`](crate::combine) otherwise: NURBS faces, pairs with no closed form, the
 ///   budget, the stop flag, defects.
 pub fn split(body: &Brep, tool: &Tool<'_>, cx: &mut Cx<'_>) -> Result<Sides, BooleanError> {
-    solid(body)?;
+    solid(body.faces())?;
     same_document(body, Operand::from_raw(0), cx)?;
+    let other = match *tool {
+        Tool::Sheet { sheet, .. } => Some(sheet),
+        Tool::Surface(_) => None,
+    };
+    let (found, spent) = cx.own_budget(|budget, cx| {
+        let found = crate::touching::look(body, Operand::from_raw(0), other, budget, cx.stop)?;
+        Ok::<_, BooleanError>((found, budget.used()))
+    })?;
+    let found = found.filter(Apart::touches);
+    let Some(found) = found.as_ref().filter(|f| f.takes(body)) else {
+        let made = on_rest(spent, cx, BooleanError::of_limit, |cx| {
+            one_way(body, tool, Alone::Yes, cx)
+        });
+        return match made {
+            Ok(mut sides) => {
+                sides.done.report.work = sides.done.report.work.saturating_add(spent);
+                Ok(sides)
+            }
+            Err(e) => Err(found.as_ref().map_or(e, |f| f.named(e))),
+        };
+    };
+    // Solids that touch, each by itself ([`crate::touching`]).
+    let (done, told) = crate::touching::each(body, found, spent, cx, |part, cx| {
+        let Sides {
+            done,
+            front,
+            back,
+            clear,
+        } = one_way(part, tool, Alone::No, cx)?;
+        Ok((done, [front, back, clear]))
+    })?;
+    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    for (moved, sides) in told {
+        for (list, side) in lists.iter_mut().zip(sides) {
+            list.extend(side.iter().map(|r| moved.get(r).copied().unwrap_or(*r)));
+        }
+    }
+    let [mut front, mut back, mut clear] = lists;
+    if front.is_empty() && back.is_empty() {
+        cx.scratch.note_unreported(done.report.work);
+        return Err(refused(SplitRefusal::DoesNotDivide));
+    }
+    for list in [&mut front, &mut back, &mut clear] {
+        list.sort_unstable();
+    }
+    Ok(Sides {
+        done,
+        front,
+        back,
+        clear,
+    })
+}
+
+/// Whether the body asked of is all there is to divide: one of several that the sheet does not reach
+/// is clear of it, and no refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alone {
+    Yes,
+    No,
+}
+
+/// [`split`] of `body` taken whole.
+fn one_way(
+    body: &Brep,
+    tool: &Tool<'_>,
+    alone: Alone,
+    cx: &mut Cx<'_>,
+) -> Result<Sides, BooleanError> {
     match *tool {
         Tool::Surface(Surface::Plane(plane)) => by_plane(body, plane, cx),
         Tool::Surface(by) if quadric::takes(by) => by_quadric(body, by, cx),
         Tool::Surface(by @ Surface::Torus(t)) if t.pole().is_some() => by_horn(body, by, cx),
-        Tool::Surface(by) if iso_tool::takes(by) => by_surface_sheet(body, by, cx),
+        Tool::Surface(by) if iso_tool::takes(by) => by_surface_sheet(body, by, alone, cx),
         Tool::Surface(other) => Err(BooleanError::Unsupported(BooleanUnsupported::Split(
             SplitUnsupported::Surface(SurfaceKind::of(other)),
         ))),
         Tool::Sheet { sheet, facing } => {
             same_document(sheet, Operand::from_raw(1), cx)?;
-            by_sheet(body, sheet, facing, cx)
+            by_sheet(body, sheet, facing, alone, cx)
         }
     }
 }
 
-/// Refuses a body that is not solids: every face solid on one side and void on the
+/// `body` split by `by` run on straight past each of its sides that ends inside the body's material,
+/// until it reaches across the body's box ([`carry_across`]): the split by a face, given its surface,
+/// that ends inside the body. The front is the side the surface's normal points to. Trims don't count:
+/// the surface is taken over its own whole domain, so a hole in the face does not leave a hole in the cut.
+///
+/// **Which sides** is asked of the body, as in the pin (`query::tool_reach::sides_meeting`): the surface
+/// is met with it as it is, and a side is carried on where a piece of the surface in the material ends on
+/// it with no wall of the body there. One that ends on a wall, or clear of the body (in a pocket, a gap, or the
+/// empty corner beside an L-shaped body), stays where it is, and what lies past it is not cut. A longer
+/// side is asked again in the longer surface. A surface no side of which ends in the material gives what
+/// [`split`] gives by [`Tool::Surface`].
+///
+/// **How far** is asked of the box: a side that is carried on goes right across it, so past a gap it
+/// cuts the material beyond the gap too, as in the pin.
+///
+/// The parts of the body the surface does not reach, carried on as it is, are in [`Sides::clear`], as in
+/// [`split`].
+///
+/// perf: one build, of the surface as it cuts; it is met with the body once as given and once more each
+/// time a side is found to end in the material, five times at most.
+///
+/// # Errors
+///
+/// Those of [`split`], and [`SplitRefusal::NotCarried`] (as [`BooleanRefusal::Split`]).
+pub fn split_carried(body: &Brep, by: &Surface, cx: &mut Cx<'_>) -> Result<Sides, BooleanError> {
+    if !matches!(by, Surface::Nurbs(_) | Surface::Procedural(_)) {
+        return split(body, &Tool::Surface(by), cx);
+    }
+    let tol = cx.doc.resolution().zone().mm();
+    let proofs = cx.settings.proofs;
+    cx.own_budget(|budget, cx| {
+        // the faces' table with its empty slots, however few of them are live
+        pay(0, budget, cx.stop)?;
+        let faces = body.faces_by(|n| pay(n as u64, budget, cx.stop))?;
+        pay(faces.len() as u64, budget, cx.stop)?;
+        solid(faces)?;
+        same_document(body, Operand::from_raw(0), cx)?;
+        body.read_boxes_by(|n| pay(n as u64, budget, cx.stop))?;
+        let across = body.bounding_box().ok_or_else(defect)?;
+        let mut ends = [false; 4];
+        let mut carried: Option<Carried> = None;
+        loop {
+            let on = carried.as_ref().map_or(by, |c| &c.surface);
+            pay(net_points(on), budget, cx.stop)?;
+            let (sheet, facing) = iso_tool::sheet(on, *cx.doc)?.ok_or_else(defect)?;
+            let met = sheet_met(body, &sheet, budget, cx)?;
+            let mut found = sides_in_material(&met, &sheet, facing, budget, cx.stop)?;
+            if carried.is_none() {
+                points_in_body(body, &sheet, facing, &mut found, budget, cx)?;
+            }
+            // A side carried on is out of the box, so each round adds one or is the last.
+            if !ends.iter().zip(found).any(|(had, now)| now && !had) {
+                let built = sheet_walls(body, &sheet, met, budget, cx)?;
+                let sides = sheet_sides(built, &sheet, facing, Alone::Yes, budget, cx.stop)?;
+                match carried {
+                    Some(c) => c.owed.into_iter().for_each(|o| cx.scratch.owe(o, None)),
+                    None => iso_tool::owed(by)
+                        .into_iter()
+                        .for_each(|o| cx.scratch.owe(o, None)),
+                }
+                return Ok(sides);
+            }
+            for (had, now) in ends.iter_mut().zip(found) {
+                *had |= now;
+            }
+            carried = Some(
+                carry_across(by, ends, &across, tol, proofs, budget, cx.stop).map_err(
+                    |e| match e {
+                        CarryError::Refused(why) => refused(SplitRefusal::NotCarried(why)),
+                        CarryError::Halted(Halted::Exhausted(e)) => {
+                            BooleanError::Exhausted { limit: e.limit }
+                        }
+                        CarryError::Halted(Halted::Stopped) => BooleanError::Cancelled,
+                        CarryError::NoBox => defect(),
+                    },
+                )?,
+            );
+        }
+    })
+}
+
+/// The points of the net a sheet on `s` is written from; 0 for a surface with none.
+fn net_points(s: &Surface) -> u64 {
+    let n = match s {
+        Surface::Nurbs(n) => n.as_ref(),
+        Surface::Procedural(p) => p.net(),
+        _ => return 0,
+    };
+    n.points().points().len() as u64
+}
+
+/// The side of the one face `f`'s box a use of an edge runs along, in [`carry_across`]'s order.
+fn side_of(f: Face<'_>, geom: &UseGeom) -> Option<usize> {
+    let UseGeom::Pcurve { curve, interval } = geom else {
+        return None;
+    };
+    let Surface::Nurbs(n) = f.surface() else {
+        return None;
+    };
+    let d = n.domain();
+    let (u, v) = (d.x_interval(), d.y_interval());
+    let [a, b] = [interval.min(), interval.max()].map(|t| curve.point(t));
+    [
+        a.x == u.min() && b.x == u.min(),
+        a.x == u.max() && b.x == u.max(),
+        a.y == v.min() && b.y == v.min(),
+        a.y == v.max() && b.y == v.max(),
+    ]
+    .iter()
+    .position(|&on| on)
+}
+
+/// The sides of `sheet`'s one face `facing` that end in the body's material: a piece of the face in
+/// the material ends on the side, and the body has no wall there. A unit is paid for each operand face,
+/// piece, use and drawn edge before it is read.
+fn sides_in_material(
+    met: &Meet,
+    sheet: &Brep,
+    facing: FaceId,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<[bool; 4], BooleanError> {
+    let (draft, face) = (&met.imprinted.draft, sheet.face(facing).ok_or_else(defect)?);
+    let uses = |f: FaceId| {
+        let uses = draft.face(f).into_iter().flat_map(Face::loops);
+        uses.flat_map(Loop::uses).map(Use::record)
+    };
+    // The body's own edges, and what the sheet draws on its faces.
+    let (mut walls, mut pieces) = (BTreeSet::<EdgeId>::new(), Vec::new());
+    for (&(side, _), of) in &met.imprinted.pieces {
+        pay(1, budget, stop)?;
+        for &f in of {
+            pay(1, budget, stop)?;
+            if side == Side::B {
+                pieces.push(f);
+                continue;
+            }
+            for used in uses(f) {
+                pay(1, budget, stop)?;
+                walls.insert(used.edge);
+            }
+        }
+    }
+    let cuts = met.imprinted.cuts.iter().copied().map(Some);
+    for drawn in cuts.chain(met.imprinted.lying.iter().copied()) {
+        pay(1, budget, stop)?;
+        walls.extend(drawn);
+    }
+    // A seam is no side, and a side that is one point is asked by it ([`points_in_body`]).
+    let mut open = [false; 4];
+    for used in face.loops().flat_map(Loop::uses) {
+        pay(1, budget, stop)?;
+        let e = used.edge();
+        if e.fins().len() == 1
+            && !matches!(e.shape(), EdgeShape::Collapsed)
+            && let Some(slot) = side_of(face, used.geom()).and_then(|i| open.get_mut(i))
+        {
+            *slot = true;
+        }
+    }
+    let mut out = [false; 4];
+    for f in pieces {
+        pay(1, budget, stop)?;
+        if !matches!(met.classes.class.get(&f), Some(Class::In(_))) {
+            continue;
+        }
+        let on_side =
+            |u: &EdgeUse| !walls.contains(&u.edge) && matches!(u.geom, UseGeom::Pcurve { .. });
+        for used in uses(f) {
+            pay(1, budget, stop)?;
+            if !on_side(used) {
+                continue;
+            }
+            let side = side_of(face, &used.geom).ok_or_else(defect)?;
+            if let (Some(slot), Some(&open)) = (out.get_mut(side), open.get(side)) {
+                *slot |= open;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Adds to `found` the sides of `sheet`'s one face `facing` that are one point, where that point is in
+/// the body or on a face of it off its edges: a cut would end there. The pole of a surface closed
+/// round it is no side.
+fn points_in_body(
+    body: &Brep,
+    sheet: &Brep,
+    facing: FaceId,
+    found: &mut [bool; 4],
+    budget: &mut Budget,
+    cx: &Cx<'_>,
+) -> Result<(), BooleanError> {
+    let face = sheet.face(facing).ok_or_else(defect)?;
+    if sheet.edges().any(|e| e.fins().len() == 2) {
+        return Ok(());
+    }
+    for used in face.loops().flat_map(Loop::uses) {
+        pay(1, budget, cx.stop)?;
+        let e = used.edge();
+        if !matches!(e.shape(), EdgeShape::Collapsed) {
+            continue;
+        }
+        let at = e.start().point();
+        let inside = match classify_point(body, at, budget, cx.stop).map_err(query)? {
+            PointClass::In(r) => body.region(r).is_some_and(Region::is_solid),
+            PointClass::On(Entity::Face(_)) => true,
+            _ => false,
+        };
+        let side = side_of(face, used.geom()).ok_or_else(defect)?;
+        if let Some(slot) = found.get_mut(side) {
+            *slot |= inside;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a body of `faces` that is not solids: every face solid on one side and void on the
 /// other, and some region solid.
-fn solid(body: &Brep) -> Result<(), BooleanError> {
+fn solid<'a>(faces: impl IntoIterator<Item = Face<'a>>) -> Result<(), BooleanError> {
     let mut any = false;
-    for f in body.faces() {
+    for f in faces {
         let front = f.shell(FaceSide::Front).region().is_solid();
         let back = f.shell(FaceSide::Back).region().is_solid();
         if front == back {
@@ -227,7 +548,7 @@ fn whole(body: &Brep, front: bool, doc: Document) -> Result<Sides, BooleanError>
     let regions: Vec<RegionId> = out
         .regions()
         .filter(|r| r.is_solid())
-        .map(scx_brep::Region::id)
+        .map(Region::id)
         .collect();
     let (front, back) = if front {
         (regions, Vec::new())
@@ -238,6 +559,7 @@ fn whole(body: &Brep, front: bool, doc: Document) -> Result<Sides, BooleanError>
         done: Done::new(out, changes, Report::empty(0)),
         front,
         back,
+        clear: Vec::new(),
     })
 }
 
@@ -280,9 +602,14 @@ fn by_horn(body: &Brep, by: &Surface, cx: &mut Cx<'_>) -> Result<Sides, BooleanE
 /// ([`iso_tool::sheet`]), its one face naming the sides, so its front is the side the
 /// surface's normal points to. A tool that ends inside the body does not divide it, as the
 /// pin's sheet on the tool's domain does not (`O/split.rs:423`).
-fn by_surface_sheet(body: &Brep, by: &Surface, cx: &mut Cx<'_>) -> Result<Sides, BooleanError> {
+fn by_surface_sheet(
+    body: &Brep,
+    by: &Surface,
+    alone: Alone,
+    cx: &mut Cx<'_>,
+) -> Result<Sides, BooleanError> {
     let (sheet, facing) = iso_tool::sheet(by, *cx.doc)?.ok_or_else(defect)?;
-    let sides = by_sheet(body, &sheet, facing, cx)?;
+    let sides = by_sheet(body, &sheet, facing, alone, cx)?;
     // A fitted procedural tool divides within its net's bound of it (PF1455).
     if let Some(owed) = iso_tool::owed(by) {
         cx.scratch.owe(owed, None);
@@ -343,6 +670,7 @@ fn by_block_on(
         ),
         front,
         back,
+        clear: Vec::new(),
     })
 }
 
@@ -355,15 +683,32 @@ fn walls(
     budget: &mut Budget,
     cx: &Cx<'_>,
 ) -> Result<Built, BooleanError> {
-    let (met, _) = meet(
-        ops,
-        &Incidences::NONE,
-        None,
-        doc,
-        cx.settings.proofs,
-        budget,
-        cx.stop,
-    )?;
+    let met = met(ops, doc, budget, cx)?;
+    walls_of(ops, met, rule, cells, doc, budget, cx)
+}
+
+/// Where `ops` meet: the stages before the build.
+fn met(
+    ops: Operands<'_>,
+    doc: Document,
+    budget: &mut Budget,
+    cx: &Cx<'_>,
+) -> Result<Meet, BooleanError> {
+    let none = &Incidences::NONE;
+    let (met, _) = meet(ops, none, None, doc, cx.settings.proofs, budget, cx.stop)?;
+    Ok(met)
+}
+
+/// The build of `rule` from where `ops` `met`.
+fn walls_of(
+    ops: Operands<'_>,
+    met: Meet,
+    rule: &Rule<'_>,
+    cells: bool,
+    doc: Document,
+    budget: &mut Budget,
+    cx: &Cx<'_>,
+) -> Result<Built, BooleanError> {
     build(
         ops,
         met.imprinted,
@@ -391,15 +736,16 @@ fn by_sheet(
     body: &Brep,
     sheet: &Brep,
     facing: FaceId,
+    alone: Alone,
     cx: &mut Cx<'_>,
 ) -> Result<Sides, BooleanError> {
-    if sheet.faces().len() == 0 || sheet.regions().any(scx_brep::Region::is_solid) {
+    if sheet.faces().len() == 0 || sheet.regions().any(Region::is_solid) {
         return Err(refused(SplitRefusal::NotSheet));
     }
     if sheet.face(facing).is_none() {
         return Err(refused(SplitRefusal::NoFace(facing)));
     }
-    cx.own_budget(|budget, cx| by_sheet_on(body, sheet, facing, budget, cx))
+    cx.own_budget(|budget, cx| by_sheet_on(body, sheet, facing, alone, budget, cx))
 }
 
 /// [`by_sheet`] on `budget`, past its checks of the sheet.
@@ -407,25 +753,53 @@ fn by_sheet_on(
     body: &Brep,
     sheet: &Brep,
     facing: FaceId,
+    alone: Alone,
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Sides, BooleanError> {
-    let turned = turned(sheet, facing);
-    let doc = *cx.doc;
+    let met = sheet_met(body, sheet, budget, cx)?;
+    let built = sheet_walls(body, sheet, met, budget, cx)?;
+    sheet_sides(built, sheet, facing, alone, budget, cx.stop)
+}
+
+/// Where the body and `sheet` meet, and which pieces of the sheet are in the material.
+fn sheet_met(
+    body: &Brep,
+    sheet: &Brep,
+    budget: &mut Budget,
+    cx: &mut Cx<'_>,
+) -> Result<Meet, BooleanError> {
+    cx.rest_on_nets(body);
+    cx.rest_on_nets(sheet);
+    met(Operands { a: body, b: sheet }, *cx.doc, budget, cx)
+}
+
+/// The body with the pieces of `sheet` in it as walls, from where they `met`.
+fn sheet_walls(
+    body: &Brep,
+    sheet: &Brep,
+    met: Meet,
+    budget: &mut Budget,
+    cx: &Cx<'_>,
+) -> Result<Built, BooleanError> {
     let rule = Rule {
         solid: &in_body,
         faces: Faces::Where(&both_in_body),
     };
-    cx.rest_on_nets(body);
-    cx.rest_on_nets(sheet);
-    let built = walls(
-        Operands { a: body, b: sheet },
-        &rule,
-        false,
-        doc,
-        budget,
-        cx,
-    )?;
+    let ops = Operands { a: body, b: sheet };
+    walls_of(ops, met, &rule, false, *cx.doc, budget, cx)
+}
+
+/// The two sides of the body [`sheet_walls`] built, named by `facing`'s normal.
+fn sheet_sides(
+    built: Built,
+    sheet: &Brep,
+    facing: FaceId,
+    alone: Alone,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Sides, BooleanError> {
+    let turned = turned(sheet, facing, budget, stop)?;
     // Each region's side: `Some(true)` in front.
     let mut side: BTreeMap<RegionId, bool> = BTreeMap::new();
     let mut name = |r: RegionId, front: bool| -> Result<(), BooleanError> {
@@ -434,11 +808,14 @@ fn by_sheet_on(
             _ => Ok(()),
         }
     };
-    for f in built.body.faces() {
+    // both tables are paid for by their slots: a body cut from one with many deleted faces keeps them
+    for f in (built.body).faces_by(|n| pay(n as u64, budget, stop))? {
+        pay(1, budget, stop)?;
         let Some(origins) = built.changes.faces.origins(f.id()) else {
             continue;
         };
         for o in origins {
+            pay(1, budget, stop)?;
             let Origin::Operand(op, Entity::Face(of)) = *o else {
                 continue;
             };
@@ -453,13 +830,22 @@ fn by_sheet_on(
             name(f.shell(FaceSide::Back).region().id(), t)?;
         }
     }
-    let (mut front, mut back) = (Vec::new(), Vec::new());
-    for r in built.body.regions().filter(|r| r.is_solid()) {
+    let (mut front, mut back, mut clear) = (Vec::new(), Vec::new(), Vec::new());
+    for slot in 0..built.body.region_slots() {
+        pay(1, budget, stop)?;
+        let id = u32::try_from(slot).ok().map(RegionId::from_raw);
+        let region = id.and_then(|id| built.body.region(id));
+        let Some(r) = region.filter(|r| r.is_solid()) else {
+            continue;
+        };
         match side.get(&r.id()) {
             Some(true) => front.push(r.id()),
             Some(false) => back.push(r.id()),
-            None => return Err(refused(SplitRefusal::DoesNotDivide)),
+            None => clear.push(r.id()),
         }
+    }
+    if alone == Alone::Yes && front.is_empty() && back.is_empty() {
+        return Err(refused(SplitRefusal::DoesNotDivide));
     }
     Ok(Sides {
         done: Done::new(
@@ -469,12 +855,23 @@ fn by_sheet_on(
         ),
         front,
         back,
+        clear,
     })
 }
 
 /// Each face of `sheet` reached from `facing` across edges two faces share: `Some(true)`
-/// where it is turned against `facing`, `None` where it is reached both ways.
-fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
+/// where it is turned against `facing`, `None` where it is reached both ways. A unit for each face
+/// and for each use of an edge, the stop asked with it, before it is read.
+///
+/// # Errors
+///
+/// [`BooleanError::Exhausted`] and [`BooleanError::Cancelled`].
+fn turned(
+    sheet: &Brep,
+    facing: FaceId,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<BTreeMap<FaceId, Option<bool>>, BooleanError> {
     let mut out: BTreeMap<FaceId, Option<bool>> = BTreeMap::new();
     out.insert(facing, Some(false));
     let mut todo = vec![facing];
@@ -482,14 +879,15 @@ fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
         let Some(Some(t)) = out.get(&f).copied() else {
             continue;
         };
+        pay(1, budget, stop)?;
         let Some(face) = sheet.face(f) else {
             continue;
         };
         for l in face.loops() {
             for u in l.uses() {
-                let e = u.edge();
-                let fins: Vec<_> = e.fins().collect();
-                let [p, q] = fins.as_slice() else {
+                pay(1, budget, stop)?;
+                let mut fins = u.edge().fins();
+                let (Some(p), Some(q), None) = (fins.next(), fins.next(), fins.next()) else {
                     continue;
                 };
                 let (mine, other) = if p.face == f { (p, q) } else { (q, p) };
@@ -511,7 +909,7 @@ fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl scx_brep::Located for SplitRefusal {
@@ -526,7 +924,8 @@ impl scx_brep::Located for SplitRefusal {
             | Self::NotSheet
             | Self::DoesNotDivide
             | Self::NoFaces
-            | Self::NoTools => Vec::new(),
+            | Self::NoTools
+            | Self::NotCarried(_) => Vec::new(),
         }
     }
 }
@@ -536,6 +935,66 @@ impl scx_brep::Located for SplitUnsupported {
         match self {
             Self::Crossing { face, .. } => face.loci(),
             Self::Surface(..) => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "split_carried_tests.rs"]
+mod split_carried_tests;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use scx_num::fmath;
+    use scx_num::frame::Frame;
+    use scx_num::units::Length;
+    use scx_num::vector2d::Point2;
+    use scx_testkit::bodies::made::{Region, Segment, Span, extrude};
+
+    use super::*;
+
+    /// The closed sheet of a prism of `n` sides, `n + 2` faces that use an edge `6 n` times.
+    fn prism(n: u32) -> Brep {
+        let at = |k: u32| {
+            let a = core::f64::consts::TAU * f64::from(k % n) / f64::from(n);
+            Point2::new(10.0 * fmath::cos(a), 10.0 * fmath::sin(a))
+        };
+        let sides = (0..n).map(|k| Segment::line(at(k), at(k + 1))).collect();
+        let doc = Document::default();
+        let region = Region::new(sides, Vec::new(), doc.resolution()).unwrap();
+        let span = Span::new(Length::from_mm(0.0), Length::from_mm(5.0));
+        extrude(&region, &Frame::WORLD, span, &doc).unwrap().body
+    }
+
+    /// The walk over a sheet is paid by the face and the use before each is read: it grows with the
+    /// sheet, fits in just what it takes, and ends out of a unit less or at a stop.
+    #[test]
+    fn the_walk_over_a_sheet_is_paid_and_stops() {
+        for (n, work) in [(6, 44), (60, 422)] {
+            let sheet = prism(n);
+            let facing = sheet.faces().next().unwrap().id();
+            let walk = |limit: u64, stop: &Stop| {
+                let mut budget = Budget::new(limit);
+                let told = turned(&sheet, facing, &mut budget, stop);
+                (told, budget.used())
+            };
+            let going = Stop::new();
+            let (told, used) = walk(u64::MAX, &going);
+            assert_eq!(used, work);
+            let told = told.unwrap();
+            assert_eq!(told.len(), sheet.faces().len());
+            assert!(told.values().all(|t| *t == Some(false)));
+            assert_eq!(walk(work, &going).0.unwrap(), told);
+            let short = walk(work - 1, &going).0;
+            assert!(matches!(short, Err(BooleanError::Exhausted { limit }) if limit == work - 1));
+            let stop = Stop::new();
+            stop.set();
+            assert!(matches!(
+                walk(work, &stop),
+                (Err(BooleanError::Cancelled), 0)
+            ));
         }
     }
 }

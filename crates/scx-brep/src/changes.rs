@@ -523,6 +523,12 @@ impl<I: Tracked> KeptIndex<I> {
         let others = to.iter().copied().filter(move |&g| Some(g) != live);
         live.into_iter().chain(others)
     }
+
+    /// What [`EntityChanges::from_operand`] gives for `id` of the operand `operand`, each once.
+    pub fn of_operand(&self, operand: Operand, id: I) -> impl Iterator<Item = I> + '_ {
+        let to = self.to.get(&Origin::Operand(operand, id.into()));
+        to.map_or(&[][..], Vec::as_slice).iter().copied()
+    }
 }
 
 /// What an edit changed, by kind.
@@ -954,6 +960,13 @@ impl Log {
         if id.index() < self.start.faces {
             self.faces.keep(id, self.start.faces, || Arc::clone(face));
         }
+    }
+
+    /// The faces the draft started with that were written, in the order first written, and then a
+    /// slot for each face added since, of the draft's `slots`: one removed is still named.
+    pub(crate) fn faces_written(&self, slots: usize) -> impl Iterator<Item = FaceId> + '_ {
+        let new = (self.start.faces..slots).filter_map(|s| u32::try_from(s).ok());
+        (self.faces.list.iter().map(|(id, _)| *id)).chain(new.map(FaceId::from_slot))
     }
 
     /// Before the first write to an edge's geometry part: keeps it, without its cells.

@@ -49,7 +49,7 @@ use scx_nurbs::{Approach, NurbsCurve};
 use super::screw::{Asked, MIN_SINE, Root};
 
 /// The most halvings of a piece.
-const DEPTH: u32 = 48;
+pub(super) const DEPTH: u32 = 48;
 
 /// Bisection steps to an extremum: enough to reach the last bit of a parameter.
 const BISECTIONS: usize = 128;
@@ -215,7 +215,7 @@ fn product(a: &[Ivl], b: &[Ivl]) -> Option<Vec<Ivl>> {
 
 /// The Bernstein coefficients of a polynomial piece on both sides of the place `at` of its own
 /// fraction, enclosed.
-fn parted(c: &[Ivl], at: Ivl) -> (Vec<Ivl>, Vec<Ivl>) {
+pub(super) fn parted(c: &[Ivl], at: Ivl) -> (Vec<Ivl>, Vec<Ivl>) {
     let before = Ivl::from(1.0) - at;
     let mut row = c.to_vec();
     let (mut left, mut right) = (Vec::with_capacity(c.len()), Vec::with_capacity(c.len()));
@@ -235,18 +235,18 @@ fn parted(c: &[Ivl], at: Ivl) -> (Vec<Ivl>, Vec<Ivl>) {
 }
 
 /// The profile asked for its touches.
-struct Profile<'a> {
-    n: &'a NurbsCurve<3>,
-    at: &'a Asked,
+pub(super) struct Profile<'a> {
+    pub(super) n: &'a NurbsCurve<3>,
+    pub(super) at: &'a Asked,
 }
 
 impl Profile<'_> {
-    fn point(&self, v: f64, from: Approach) -> Option<Point3> {
+    pub(super) fn point(&self, v: f64, from: Approach) -> Option<Point3> {
         self.n.point(v, from).ok().map(Point3::from_array)
     }
 
     /// How much farther than the radius it stands from the axis at `v`.
-    fn off(&self, v: f64, from: Approach) -> Option<f64> {
+    pub(super) fn off(&self, v: f64, from: Approach) -> Option<f64> {
         let q = self.point(v, from)? - self.at.o;
         let off = (q - self.at.k * q.dot(self.at.k)).length() - self.at.radius;
         off.is_finite().then_some(off)
@@ -254,7 +254,7 @@ impl Profile<'_> {
 
     /// The sine of its angle with the circle of its own distance from the axis at `v`, positive
     /// where that grows.
-    fn sine(&self, v: f64, from: Approach) -> Option<f64> {
+    pub(super) fn sine(&self, v: f64, from: Approach) -> Option<f64> {
         let [p, d] = self.n.derivs::<2>(v, from).ok()?;
         let q = Point3::from_array(p) - self.at.o;
         let (q, d) = (q - self.at.k * q.dot(self.at.k), Vec3::from_array(d));
@@ -332,6 +332,116 @@ impl Valleys<'_> {
     fn close(&mut self) {
         self.lowest.extend(self.open.take().map(|(v, _)| v));
     }
+}
+
+/// Where the profile `n` passes the radius in its window when its distance from the axis is proved to
+/// run one way wherever it comes near (row `PF11534`): once, or not at all. A thread's flank moved off
+/// is such a profile, a cubic one, for which [`super::screw`] has no closed form. `None` for a profile
+/// that turns near the radius or runs along it ([`touches`]), and for one that grazes it
+/// ([`MIN_SINE`]).
+///
+/// The stretches are read as [`touches`] reads them. Between two that are clear the distance only grows,
+/// or only falls, the same way in all, so it passes the radius no second time. An end of the window
+/// within the clearance of the radius is the crossing where the profile does not reach it.
+///
+/// None of this, nor the sine at the one place, says how far the crossing moves when the surfaces stand
+/// off the profile by their rounding ([`Asked::surfaces`]): on a steep profile many times that.
+/// [`Root::stray`] bounds it. A point of the surfaces on both is at a parameter where the profile is
+/// within the rounding of the radius; those are one stretch about the crossing, for the distance runs
+/// one way there, and the profile's speed over it times its length is how far it gets. Twice the
+/// rounding is taken, which leaves room for the distance's own.
+pub(super) fn crosses_once(n: &NurbsCurve<3>, at: &Asked) -> Option<Vec<Root>> {
+    let [lo, hi] = at.window;
+    if !(lo < hi && at.clear > 0.0 && at.clear < at.radius) {
+        return None;
+    }
+    let x = at.k.normalized()?.any_perp().as_vec();
+    let y = at.k.cross(x);
+    let profile = Profile { n, at };
+    let inner = n.knot_vector().breakpoints().map(|(k, _)| k);
+    let mut cuts = vec![lo];
+    cuts.extend(inner.filter(|&k| k > lo && k < hi));
+    cuts.push(hi);
+    let mut way = 0.0;
+    for w in cuts.windows(2) {
+        let &[a, b] = w else { return None };
+        let (gap, weight) = n.radial_gap(a, b, at.o, x, y, at.radius)?;
+        let mut stack = vec![Stretch {
+            v: [a, b],
+            gap,
+            weight,
+            depth: 0,
+        }];
+        while let Some(s) = stack.pop() {
+            match s.reads(at.radius, at.clear) {
+                Reads::Clear(_) => {}
+                Reads::OneWay(w) if way == 0.0 || way == w => way = w,
+                Reads::Halve => stack.extend(s.halve()?),
+                Reads::OneWay(_) | Reads::Turns(_) | Reads::Strip => return None,
+            }
+        }
+    }
+    if way == 0.0 {
+        // Clear of the radius all along.
+        return Some(Vec::new());
+    }
+    let ahead = |v, from| Some(way * profile.off(v, from)?);
+    let (first, last) = (ahead(lo, Approach::Above)?, ahead(hi, Approach::Below)?);
+    if first > at.clear || last < -at.clear {
+        return Some(Vec::new());
+    }
+    // The neighbouring parameters, or the one end, where the distance passes `level`.
+    let passes = |level: f64| -> Option<[f64; 2]> {
+        if first >= level {
+            return Some([lo; 2]);
+        }
+        if last <= level {
+            return Some([hi; 2]);
+        }
+        let (mut a, mut b) = (lo, hi);
+        loop {
+            let m = 0.5 * (a + b);
+            if m <= a || m >= b {
+                return Some([a, b]);
+            }
+            if ahead(m, Approach::Above)? < level {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+    };
+    let [_, v] = passes(0.0)?;
+    let off = 2.0 * at.surfaces;
+    if !(off <= at.clear) {
+        return None;
+    }
+    let ([from, _], [_, to]) = (passes(-off)?, passes(off)?);
+    // It gets to one side or the other.
+    let mut sides = [off; 2];
+    for w in cuts.windows(2) {
+        let &[a, b] = w else { return None };
+        for (side, [p, q]) in sides.iter_mut().zip([[from, v], [v, to]]) {
+            let over = q.min(b) - p.max(a);
+            if over > 0.0 {
+                *side += n.piece_bounds(a, b)?.speed.hi * over;
+            }
+        }
+    }
+    let stray = sides[0].max(sides[1]) * (1.0 + 8.0 * f64::EPSILON);
+    let side = if v >= hi {
+        Approach::Below
+    } else {
+        Approach::Above
+    };
+    (profile.sine(v, side)?.abs() > MIN_SINE).then_some(())?;
+    Some(vec![Root {
+        v,
+        at: profile.point(v, side)?,
+        side,
+        touch: false,
+        stray,
+    }])
 }
 
 /// Where the profile `n` touches the cylinder of [`Asked::radius`] in the window, each place a
@@ -483,6 +593,7 @@ pub(super) fn touches(n: &NurbsCurve<3>, at: &Asked) -> Option<Vec<Root>> {
             at: p,
             side: from,
             touch: true,
+            stray: 0.0,
         });
     }
     Some(out)

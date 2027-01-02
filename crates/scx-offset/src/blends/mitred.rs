@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scx_blend::Size as AskSize;
 use scx_brep::op::Cx;
-use scx_brep::{Brep, Edge, EdgeShape, Face, FaceId, Use};
+use scx_brep::{Brep, Edge, EdgeId, EdgeShape, Face, FaceId, Use};
 use scx_num::budget::Budget;
 use scx_num::error::ErrorKind;
 use scx_num::fmath;
@@ -137,7 +137,8 @@ pub(super) fn groups(
             off |= seen
                 .get(f)
                 .is_some_and(|s| s.stored || !s.across.is_empty())
-                || runs_past(body, *f, &seen, balance, cx)?;
+                || runs_past(body, *f, &seen, balance, cx)?
+                || rings_on_a_curve(body, *f, &seen, balance, cx)?;
         }
         if !off || !mitred(body, &group, (&seen, &mut rails), asked, balance, cx)? {
             continue;
@@ -245,6 +246,38 @@ impl<'b> Rails<'b> {
         };
         Ok([normal(f, g)?, normal(g, f)?])
     }
+
+    /// Whether `f` and `g` meet at an angle in the middle of every edge they share: the cosine of their
+    /// normals there, each read on its own use, is under `along`. A round around a wall in two halves
+    /// is two pieces that share two edges, so the edge must be the same for both.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::of`]'s, with a unit for each use; [`BlendWhy::NoSection`] where they share no edge or
+    /// one has no normal there.
+    fn apart(
+        &mut self,
+        body: &'b Brep,
+        [f, g]: [FaceId; 2],
+        along: f64,
+        balance: &mut Budget,
+        cx: &mut Cx<'_>,
+    ) -> Result<bool, OffsetError> {
+        let mut normals = |on: FaceId, other: FaceId| {
+            let none = || unsupported(on, BlendWhy::NoSection);
+            let face = body.face(on).ok_or_else(none)?;
+            let mut at: BTreeMap<EdgeId, Vec3> = BTreeMap::new();
+            for u in self.of(face, other, balance, cx)?.to_vec() {
+                corner_turns::pay(balance, cx)?;
+                at.insert(u.edge().id(), normal_at_middle(face, u).ok_or_else(none)?);
+            }
+            if at.is_empty() { Err(none()) } else { Ok(at) }
+        };
+        let (of_f, of_g) = (normals(f, g)?, normals(g, f)?);
+        Ok(of_f
+            .iter()
+            .all(|(e, m)| of_g.get(e).is_some_and(|n| m.dot(*n).abs() < along)))
+    }
 }
 
 fn is_torus(body: &Brep, f: FaceId) -> bool {
@@ -258,7 +291,8 @@ fn is_stored(body: &Brep, f: FaceId) -> bool {
         body.face(f).map(Face::surface),
         Some(Surface::Procedural(p)) if matches!(
             p.definition(),
-            Definition::Blend(b) if b.base().blend().section() == Section::Circle
+            Definition::Blend(b) if b.base().blend().two_sided()
+                && b.base().blend().section() == Section::Circle
                 && matches!(b.base().blend().size(), Size::Constant(_))
         )
     )
@@ -474,6 +508,33 @@ fn runs_past(
     Ok(false)
 }
 
+/// Whether the ring `f` meets another ring in a mitre on a curved wall both roll on (rounds between a
+/// ball and the flat walls of a duct, issue 2830). Moved in place the two offsets still touch in the
+/// mitre's end on that wall, where their meet has two branches and no direction.
+fn rings_on_a_curve(
+    body: &Brep,
+    f: FaceId,
+    seen: &BTreeMap<FaceId, Seen>,
+    balance: &mut Budget,
+    cx: &mut Cx<'_>,
+) -> Result<bool, OffsetError> {
+    let Some(s) = seen.get(&f).filter(|_| is_torus(body, f)) else {
+        return Ok(false);
+    };
+    let flat = |g: FaceId| matches!(body.face(g).map(Face::surface), Some(Surface::Plane(_)));
+    for g in &s.beside {
+        corner_turns::pay(balance, cx)?;
+        let Some(o) = seen.get(g).filter(|_| is_torus(body, *g)) else {
+            continue;
+        };
+        let mut both = s.supports.iter().filter(|x| o.supports.contains(x));
+        if one_shared(s, o) && both.any(|x| !flat(*x)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether two rounds roll on one face in common.
 fn one_shared(a: &Seen, b: &Seen) -> bool {
     a.supports.iter().filter(|x| b.supports.contains(x)).count() == 1
@@ -516,11 +577,8 @@ fn mitred<'b>(
             if !one_shared(s, o) {
                 return Ok(false);
             }
-            if !turned {
-                let [a, b] = rails.normals(body, [*f, *g], balance, cx)?;
-                if a.dot(b).abs() >= along {
-                    return Ok(false);
-                }
+            if !turned && !rails.apart(body, [*f, *g], along, balance, cx)? {
+                return Ok(false);
             }
         }
     }

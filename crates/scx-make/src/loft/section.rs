@@ -50,10 +50,14 @@
 //!   and cut nothing.
 //! - **Kinds.** Lines, arcs and circles, and ellipse arcs and cubics as free-form pieces
 //!   ([`free`](super::free), task PF19-a3): a cut lands on one at its share of the length, the
-//!   parameter there found from the summed length. A whole ellipse (equal ends) or a cubic of
-//!   no length is refused `Degenerate`.
+//!   parameter there found from the summed length. A whole ellipse (equal ends) is refused
+//!   `Degenerate`.
+//! - **Points.** A segment that is one point within the resolution is no segment and is left out,
+//!   whatever its kind and in every loft, as a curve of a section in space is
+//!   ([`Section::without_points`], issue 1477).
 
 use core::f64::consts::TAU;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use scx_brep::op::{Warning, WarningKind};
@@ -71,17 +75,26 @@ use scx_planar::{CrossError, LoopCrossing, Segment};
 use super::connect::{
     Label, Pin, SectionPoint, Spot, one_or_two, one_order, pinned, spots, turned_breaks,
 };
+use super::crossing::spend;
 use super::error::{End, LoftDefect, LoftError, LoftRefusal};
 use super::folds;
 use super::free::Free;
+use super::grid::thin_point;
+use super::nurbs;
 use super::pair::{Event, Mark, Marked, about_start, align_marked};
+use super::parts::{Drawn, Whole, drawn};
 use super::rails::{Crossing, crossings};
 use super::rules::LoftRules;
 use super::runs::runs_on;
+use super::stack::{A_DERIVATIVE, Meter};
+use super::warp::points_of;
 use crate::sweep::rail::Rail;
 
 /// The smallest arc a circle is split into (radians), and the least step between breaks.
 pub(super) const MIN_SWEEP: f64 = 1e-9;
+/// A piece no longer (mm) than this on a given segment does not lie on it: twice what a whole arc's
+/// length can be off that of the arcs it was drawn in, each within the resolution of it.
+pub(super) const END_SLACK: f64 = 2.0 * TAU * MIN_EDGE;
 /// Two lone vertices whose shares of the gap between two pairs are closer than this pair.
 const SAME_SHARE: f64 = 1e-9;
 /// Two points of a loop whose distances to another are this close, as a share of its length, are
@@ -134,46 +147,61 @@ impl Section {
         }
     }
 
-    /// The section without its lines of no length, those whose two ends are one point (the
-    /// pin's `Traced::without_points`, `length > 0`; exact, no tolerance): such a line has no
-    /// vertex of its own, and the piece before it runs over it. The next kept segment goes on
-    /// the curve before only where both it and the dropped line did (a corner where either
-    /// is, the pin's `hard`). A section of such lines only is kept as it is, for the match to
-    /// refuse.
-    fn without_points(&self) -> Self {
-        let point = |s: &Segment| matches!(s, Segment::Line { start, end } if start == end);
-        if !self.segments.iter().any(point) || self.segments.iter().all(point) {
-            return self.clone();
+    /// The section without its segments that are one point within `res` ([`is_point`]), as every
+    /// loft reads it (issue 1477): such a segment has no vertex of its own, two within the
+    /// resolution of each other being one, and the piece before it runs over it. The next kept
+    /// segment goes on the curve before only where both it and the dropped one did (a corner where
+    /// either is, the pin's `hard`). The segments either side must then meet within the resolution
+    /// themselves. A section of points only is kept as it is, for the match to refuse.
+    ///
+    /// Each segment costs one unit, and a curve whose ends are one place ten more, for its control points.
+    ///
+    /// # Errors
+    ///
+    /// [`LoftError::Exhausted`] and [`LoftError::Stopped`].
+    pub(super) fn without_points(
+        &self,
+        res: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Kept<'_>, LoftError> {
+        let points = (self.segments.iter())
+            .map(|s| is_point(s, res, budget, stop))
+            .collect::<Result<Vec<bool>, _>>()?;
+        if !points.contains(&true) || !points.contains(&false) {
+            return Ok(Kept {
+                section: Cow::Borrowed(self),
+                from: (0..self.segments.len()).collect(),
+                points: points.first() == Some(&true),
+            });
         }
         let n = self.segments.len();
         let mut segments = Vec::with_capacity(n);
         let mut joins = Vec::with_capacity(n);
-        // a dropped line's join carries to the next kept segment; the first segment's, round
-        // a closed section, from the last ones dropped
-        let trailing = self.segments.iter().rev().take_while(|s| point(s)).count();
+        let mut from = Vec::with_capacity(n);
+        // a dropped segment's join carries to the next kept one; the first one's, round a closed
+        // section, from the last ones dropped
+        let trailing = points.iter().rev().take_while(|&&p| p).count();
         let mut carried = (n - trailing..n).all(|i| self.joined(i));
-        for (i, s) in self.segments.iter().enumerate() {
-            if point(s) {
+        for (i, (s, point)) in self.segments.iter().zip(points).enumerate() {
+            if point {
                 carried &= self.joined(i);
                 continue;
             }
             segments.push(*s);
             joins.push(self.joined(i) && carried);
+            from.push(i);
             carried = true;
         }
-        Self {
-            frame: self.frame,
-            segments,
-            joins: self.joins.as_ref().map(|_| joins),
-        }
-    }
-
-    /// The segment as given that segment `i` of [`Section::without_points`] is.
-    fn given(&self, i: usize) -> usize {
-        let point = |s: &Segment| matches!(s, Segment::Line { start, end } if start == end);
-        let kept = self.segments.iter().enumerate().filter(|(_, s)| !point(s));
-        // One of such lines only is kept as it is.
-        kept.map(|(k, _)| k).nth(i).unwrap_or(i)
+        Ok(Kept {
+            section: Cow::Owned(Self {
+                frame: self.frame,
+                segments,
+                joins: self.joins.as_ref().map(|_| joins),
+            }),
+            from,
+            points: false,
+        })
     }
 
     /// Whether segment `i` goes on the curve of the one before it.
@@ -181,6 +209,121 @@ impl Section {
         let joins = self.joins.as_ref();
         joins.and_then(|j| j.get(i)).copied().unwrap_or(false)
     }
+}
+
+/// A section as a loft reads it, without its points ([`Section::without_points`]).
+pub(super) struct Kept<'a> {
+    pub(super) section: Cow<'a, Section>,
+    /// The segment as given that each of its segments is, or starts on.
+    from: Vec<usize>,
+    /// Every segment of it is a point.
+    points: bool,
+}
+
+impl Kept<'_> {
+    /// Refuses a section of points only, each of no length to loft.
+    pub(super) fn some_length(&self, section: usize) -> Result<(), LoftError> {
+        if self.points {
+            let segment = 0;
+            return Err(LoftError::Refused(LoftRefusal::Degenerate {
+                section,
+                segment,
+            }));
+        }
+        Ok(())
+    }
+
+    /// The segment as given that segment `i` is.
+    pub(super) fn given(&self, i: usize) -> usize {
+        self.from.get(i).copied().unwrap_or(i)
+    }
+
+    /// `e` of the section, its segment the one as given.
+    pub(super) fn named(&self, mut e: LoftError) -> LoftError {
+        if let LoftError::Segment { segment, .. }
+        | LoftError::Refused(
+            LoftRefusal::Open { segment, .. }
+            | LoftRefusal::Degenerate { segment, .. }
+            | LoftRefusal::FreeForm { segment, .. }
+            | LoftRefusal::Gap { curve: segment, .. },
+        ) = &mut e
+        {
+            *segment = self.given(*segment);
+        }
+        e
+    }
+
+    /// The place `p`, on a segment as given, on the segments kept: a segment left out is the point
+    /// the one after it starts at, or behind the last of an open section the one before ends at.
+    pub(super) fn place(&self, p: SectionPoint, closed: bool) -> SectionPoint {
+        // Which are kept before it. (One past the last given stays one past the last.)
+        let before = self.from.partition_point(|&i| i < p.segment);
+        if self.from.get(before) == Some(&p.segment) {
+            return SectionPoint {
+                segment: before,
+                ..p
+            };
+        }
+        let last = self.from.len().saturating_sub(1);
+        let (segment, fraction) = match (before > last, closed) {
+            (false, _) => (before, 0.0),
+            (true, true) => (0, 0.0),
+            (true, false) => (last, 1.0),
+        };
+        SectionPoint { segment, fraction }
+    }
+}
+
+/// The `connectors` on the sections `kept`, each place of theirs on a segment as given. One off
+/// its section stays off it, for the match to refuse.
+pub(super) fn connectors_on(
+    connectors: &[Vec<SectionPoint>],
+    given: &[Section],
+    kept: &[Kept<'_>],
+    closed: bool,
+) -> Vec<Vec<SectionPoint>> {
+    let place = |(k, p): (usize, &SectionPoint)| match (given.get(k), kept.get(k)) {
+        (Some(s), Some(kept)) if p.segment < s.segments.len() => {
+            if (0.0..=1.0).contains(&p.fraction) {
+                kept.place(*p, closed)
+            } else {
+                *p
+            }
+        }
+        // past the last given, and so past the last kept
+        _ => *p,
+    };
+    let one = |c: &Vec<SectionPoint>| c.iter().enumerate().map(place).collect();
+    connectors.iter().map(one).collect()
+}
+
+/// Whether the segment is one point, thinner than `res`: the control points of its curve are shown to
+/// lie nearer its start than that, as a curve in space is read ([`Chain`](super::sheet::Chain)). An arc of no turn or no
+/// radius and an ellipse's arc of no turn are none, for the match to refuse: from a point to
+/// itself, each may be meant to go right round.
+fn is_point(s: &Segment, res: f64, budget: &mut Budget, stop: &Stop) -> Result<bool, LoftError> {
+    spend(budget, stop, 1)?;
+    let ends = [s.start(), s.end()].map(|p| Point3::new(p.x, p.y, 0.0));
+    if matches!(s, Segment::Circle { .. }) || !thin_point(&ends, res) {
+        return Ok(false);
+    }
+    if matches!(s, Segment::Line { .. }) {
+        return Ok(true);
+    }
+    // No segment has more control points than a Bezier of the highest degree, 10.
+    spend(budget, stop, 10)?;
+    let (frame, x, y) = (Frame::WORLD, *Frame::WORLD.x(), *Frame::WORLD.y());
+    let Ok(pieces) = pieces_in(0, &frame, core::slice::from_ref(s), x, y) else {
+        return Ok(false);
+    };
+    let placed = Placed {
+        origin: frame.origin(),
+        a: x,
+        s: y,
+        n: *frame.z(),
+        pieces,
+    };
+    Ok(nurbs::open(&placed).is_ok_and(|c| thin_point(&points_of(&c), res)))
 }
 
 /// A piece of a matched section in its carried coordinates: a line, a circular arc or a
@@ -598,6 +741,15 @@ pub(super) fn pieces_in(
                     (t0 - t1).rem_euclid(TAU)
                 };
                 if !(turn > MIN_SWEEP && r > 0.0) {
+                    // From one point to another, an arc that hardly turns is its chord to
+                    // rounding.
+                    if turn <= MIN_SWEEP && r > 0.0 && start != end {
+                        out.push(Piece::Line {
+                            a: map(start),
+                            b: map(end),
+                        });
+                        continue;
+                    }
                     return Err(degenerate());
                 }
                 let c = map(centre);
@@ -642,10 +794,15 @@ pub(super) fn pieces_in(
                 let f = Free::of(seg).ok_or_else(degenerate)?.mapped(map, turn);
                 let piece = Piece::free(f, map(start), map(end));
                 let len = piece.length();
-                if ellipse_whole || len.is_nan() || len <= 0.0 {
+                if ellipse_whole || len.is_nan() || len < 0.0 {
                     return Err(degenerate());
                 }
-                piece
+                if len == 0.0 {
+                    let a = map(start);
+                    Piece::Line { a, b: a }
+                } else {
+                    piece
+                }
             }
             _ => {
                 return Err(LoftError::Segment {
@@ -744,7 +901,8 @@ pub(super) enum Way {
 }
 
 /// What a loft's sections are held to besides each other.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // each asked for alone
 pub(super) struct Holds<'a> {
     /// A point the loft runs on to after the last section (a collapsed section, task `CO32b`).
     pub(super) apex: Option<Point3>,
@@ -756,6 +914,9 @@ pub(super) struct Holds<'a> {
     pub(super) motions: &'a [super::build::Motion],
     /// The rails the loft runs along.
     pub(super) rails: &'a [Rail],
+    /// Whether the rails leave the sections as they would be matched without any: a smooth section
+    /// begins, and a circle is split, where it is then, not where the rails meet it.
+    pub(super) unguided: bool,
     /// How far from a section a rail meeting its plane more than once may meet it
     /// ([`Reach::within`](super::rails::Reach)): the loft's tolerance; below the resolution
     /// (as by default), the resolution.
@@ -767,8 +928,30 @@ pub(super) struct Holds<'a> {
     pub(super) piecewise: bool,
     /// No caps: the walls alone ([`loft_uncapped`](super::loft_uncapped)).
     pub(super) uncapped: bool,
+    /// Whether a wall seen to run through itself is made again (`super::stack`).
+    pub(super) again: bool,
     /// The rules it is made by.
     pub(super) rules: LoftRules,
+}
+
+impl Holds<'_> {
+    /// Held to nothing else, made by `rules`.
+    pub(super) fn by(rules: LoftRules) -> Self {
+        Self {
+            apex: None,
+            connectors: &[],
+            corners: &[],
+            motions: &[],
+            rails: &[],
+            unguided: false,
+            within: 0.0,
+            way: Way::default(),
+            piecewise: false,
+            uncapped: false,
+            again: false,
+            rules,
+        }
+    }
 }
 
 /// A loft's sections matched.
@@ -790,6 +973,9 @@ pub(super) struct Matched {
     /// The sections two of whose segments may cross ([`WarningKind::SectionMayCross`]) or were not
     /// told apart ([`WarningKind::SectionNotChecked`]).
     pub(super) warnings: Vec<Warning>,
+    /// The sections on the whole curves they run along, where one was drawn in parts
+    /// ([`LoftRules::whole_curves`]).
+    pub(super) drawn: Option<Vec<Drawn>>,
 }
 
 impl Matched {
@@ -836,18 +1022,41 @@ pub(super) fn matched(
             count: sections.len(),
         }));
     }
-    // PF1368: a segment of no length (a corner drawn twice) is left out of the match, as the
+    // PF1368: a segment that is one point (a corner drawn twice) is left out of the match, as the
     // pin's `Traced::without_points`; [`sources`] names it under the wall before it.
-    let kept: Vec<Section> = sections.iter().map(Section::without_points).collect();
-    let given = sections;
-    let sections = kept.as_slice();
+    let mut kept = Vec::with_capacity(sections.len());
+    for (k, s) in sections.iter().enumerate() {
+        let one = s.without_points(res, budget, stop)?;
+        if one.points || one.from.len() < s.segments.len() {
+            closed(k, &s.segments, res)?;
+            one.some_length(k)?;
+        }
+        kept.push(one);
+    }
+    let mut connectors = connectors_on(to.connectors, sections, &kept, true);
+    // (a wall for each piece as given is what `piecewise` asks for)
+    let whole_curves = to.rules.whole_curves && !to.piecewise;
+    let mut meter = Meter::new(budget, stop);
+    // each segment read, and each place of a connector looked for among them
+    let each = A_DERIVATIVE + connectors.len();
+    let whole = (kept.iter())
+        .map(|k| k.read_by(whole_curves, res, &mut || meter.step(each)))
+        .collect::<Result<Vec<Whole<'_>>, _>>()?;
+    meter.settle()?;
+    for c in &mut connectors {
+        for (p, whole) in c.iter_mut().zip(&whole) {
+            *p = whole.place(*p);
+        }
+    }
+    let read: Vec<&Section> = whole.iter().map(|w| w.section.as_ref()).collect();
+    let sections = read.as_slice();
     let (mut loops, turned) =
-        Loops::new(sections, to.apex, to.way, res).map_err(|e| named_as_given(given, e))?;
-    let warnings = not_crossed(given, sections, res, budget, stop)?;
+        Loops::new(sections, to.apex, to.way, res).map_err(|e| named_as_given(&kept, &whole, e))?;
+    let warnings = not_crossed(&kept, res, budget, stop)?;
     loops.piecewise = to.piecewise;
     let crossings = crossings(&loops.placed, to.rails, res, res.max(to.within), to.apex)?;
     // One or two rails turn the smooth sections and circles of the loft.
-    let guides: Vec<Vec<Point2>> = if (1..=2).contains(&to.rails.len()) {
+    let guides: Vec<Vec<Point2>> = if !to.unguided && (1..=2).contains(&to.rails.len()) {
         let on = loops.placed.iter().enumerate();
         on.map(|(k, p)| {
             let hits = crossings.iter().filter_map(|r| r.get(k));
@@ -875,7 +1084,7 @@ pub(super) fn matched(
             }
         }
     } else {
-        loops.connected(to.connectors, &turned, &guides, budget, stop)
+        loops.connected(&connectors, &turned, &guides, budget, stop)
     }?;
     let Matched {
         placed,
@@ -894,8 +1103,13 @@ pub(super) fn matched(
         // perf: the written curves are built once more here and sampled 32 times a piece: two
         // parallel squares +0.21M instructions (+22%), two fitted eggs +8.5M (+19%).
         owed.push(Owed::WallsFold);
-        if folds::walls_fold(&placed, joins.as_deref(), res)? {
-            return Err(LoftError::Refused(LoftRefusal::WallsFold { section: 0 }));
+        let found = folds::walls_fold(&placed, joins.as_deref(), res, budget, stop)?;
+        if let Some(folds::Fold { place, by, .. }) = found {
+            return Err(LoftError::Refused(LoftRefusal::WallsFold {
+                section: 0,
+                place,
+                by,
+            }));
         }
     }
     for o in retried {
@@ -910,33 +1124,44 @@ pub(super) fn matched(
         crossings,
         owed,
         warnings,
+        drawn: drawn(whole),
     })
 }
 
-/// `e` of sections without their points, its segment the one of the `given` sections.
-fn named_as_given(given: &[Section], mut e: LoftError) -> LoftError {
-    if let LoftError::Segment {
+/// `e` of the sections `kept`, its segment the one as given.
+fn named_as_given(kept: &[Kept<'_>], whole: &[Whole<'_>], mut e: LoftError) -> LoftError {
+    let (LoftError::Segment {
         section, segment, ..
     }
     | LoftError::Refused(
         LoftRefusal::Open { section, segment } | LoftRefusal::Degenerate { section, segment },
-    ) = &mut e
-        && let Some(s) = given.get(*section)
+    )) = &mut e
+    else {
+        return e;
+    };
+    let (Some(k), Some(w)) = (kept.get(*section), whole.get(*section)) else {
+        return e;
+    };
+    let (first, last) = (w.kept(*segment), w.last_kept(*segment));
+    if let LoftError::Refused(LoftRefusal::Open { segment, .. }) = &mut e {
+        // open past its end
+        *segment = last;
+    } else if let LoftError::Segment { segment, .. }
+    | LoftError::Refused(LoftRefusal::Degenerate { segment, .. }) = &mut e
     {
-        *segment = s.given(*segment);
+        *segment = first;
     }
-    e
+    k.named(e)
 }
 
 /// Refuses a section with two segments proved to cross, as drawn and as the skin closes it
 /// ([`loop_crossing`](scx_planar::loop_crossing)): it bounds no one region. The warnings are of the
-/// sections where two may cross, or whose search did not finish. All name the segments of the `given` sections, whose points
-/// `sections` leaves out.
+/// sections where two may cross, or whose search did not finish. All name the segments as given, whose
+/// points `kept` leaves out.
 // perf: the box pairs of each section, one contact for each pair of neighbours and the certified
 // crossings of two that turn enough to meet again beside their corner, which no loft paid before.
 fn not_crossed(
-    given: &[Section],
-    sections: &[Section],
+    kept: &[Kept<'_>],
     res: f64,
     budget: &mut Budget,
     stop: &Stop,
@@ -951,21 +1176,21 @@ fn not_crossed(
             kind,
         });
     };
-    for (section, (as_given, s)) in given.iter().zip(sections).enumerate() {
-        match scx_planar::loop_crossing(&s.segments, res, budget, stop) {
+    for (section, k) in kept.iter().enumerate() {
+        match scx_planar::loop_crossing(&k.section.segments, res, budget, stop) {
             // A cusp or a touch is a profile, and builds.
             Ok(LoopCrossing::NoneFound) => {}
             Ok(LoopCrossing::Undecided { segments }) => {
-                let segments = segments.map(|i| as_given.given(i));
+                let segments = segments.map(|i| k.given(i));
                 warn(WarningKind::SectionNotChecked { section, segments });
             }
             // A crossing the numbers do not settle builds as one: nothing says it is simple.
             Ok(LoopCrossing::Unresolved { segments, .. }) => {
-                let segments = segments.map(|i| as_given.given(i));
+                let segments = segments.map(|i| k.given(i));
                 warn(WarningKind::SectionMayCross { section, segments });
             }
             Ok(LoopCrossing::Crosses { segments, .. }) => {
-                let segments = segments.map(|i| as_given.given(i));
+                let segments = segments.map(|i| k.given(i));
                 return Err(LoftRefusal::SectionCrosses { section, segments }.into());
             }
             Err(CrossError::Exhausted(e)) => return Err(LoftError::Exhausted(e)),
@@ -1026,7 +1251,7 @@ impl Loops {
 
     /// The `sections` placed, and which of them run against how they were drawn.
     fn new(
-        sections: &[Section],
+        sections: &[&Section],
         apex: Option<Point3>,
         way: Way,
         res: f64,
@@ -1243,6 +1468,7 @@ impl Loops {
                 crossings: Vec::new(),
                 owed,
                 warnings: Vec::new(),
+                drawn: None,
             });
         }
         let kept = |j: usize| marks.iter().any(|m| m.get(j).is_some_and(|m| m.kept()));
@@ -1266,6 +1492,7 @@ impl Loops {
             crossings: Vec::new(),
             owed,
             warnings: Vec::new(),
+            drawn: None,
         })
     }
 
@@ -1649,9 +1876,11 @@ pub(super) fn stations(pieces: &[Piece]) -> (Vec<f64>, f64) {
 /// over, `[section][piece]`, increasing: the pin's `MatchedSection::from`
 /// (`ops::sweep::match_loft_section_runs`). Matching only cuts, turns and restarts a section's
 /// pieces, so each matched piece lies on one given segment: the one whose stretch of the loop,
-/// as given and placed alike ([`pieces_in`]), holds the piece's middle. A given segment no piece
+/// as given and placed alike ([`pieces_in`]), holds the piece's middle. A piece along a curve drawn
+/// in parts ([`super::parts`]) lies on each it has a length of. A given segment no piece
 /// lies on has no length (a corner drawn twice): as in the pin, the piece before it runs over it,
-/// the one whose middle comes last before it.
+/// the one whose middle comes last before it. One longer than [`MIN_EDGE`] is a short part of a side,
+/// and the piece that holds its middle runs over it.
 ///
 /// # Errors
 ///
@@ -1672,22 +1901,63 @@ pub(super) fn piece_sources(
         // answer would be linear. Measured in the slice report.
         for piece in &p.pieces {
             let at = nearest(&given, &before, piece.point(0.5), 0.0);
-            from.push(vec![before.partition_point(|&b| b <= at).saturating_sub(1)]);
+            let holds = before.partition_point(|&b| b <= at).saturating_sub(1);
+            let half = 0.5 * piece.length();
+            // Whether it has a length of the segment, once round the loop either way.
+            let runs_over = |i: usize| {
+                let (lo, hi) = (
+                    before.get(i).copied().unwrap_or(total),
+                    before.get(i + 1).copied().unwrap_or(total),
+                );
+                [-total, 0.0, total].iter().any(|round| {
+                    (hi + round).min(at + half) - (lo + round).max(at - half) > END_SLACK
+                })
+            };
+            // The others it may have a length of begin before its end, or end after its start: on from
+            // the one that holds its middle, and back.
+            let n = given.len();
+            let start = |i: usize| before.get(i % n).copied().unwrap_or(total);
+            let on = (1..n)
+                .take_while(|&k| (start(holds + k) - at).rem_euclid(total) < half)
+                .map(|k| (holds + k) % n);
+            let back = (1..n)
+                .take_while(|&k| (at - start(holds + n + 1 - k)).rem_euclid(total) < half)
+                .map(|k| (holds + n - k) % n);
+            let mut over: Vec<usize> = on.chain(back).filter(|&i| runs_over(i)).collect();
+            over.push(holds);
+            over.sort_unstable();
+            over.dedup();
+            from.push(over);
             middles.push(at);
         }
-        let named: Vec<bool> = (0..given.len())
-            .map(|i| from.iter().any(|f| f.contains(&i)))
-            .collect();
+        let mut named = vec![false; given.len()];
+        for &i in from.iter().flatten() {
+            if let Some(named) = named.get_mut(i) {
+                *named = true;
+            }
+        }
         for (i, &b) in before.iter().enumerate() {
             if named.get(i) == Some(&true) {
                 continue;
             }
-            let back = |at: f64| (b - at).rem_euclid(total.max(f64::MIN_POSITIVE));
-            let last = middles
-                .iter()
-                .enumerate()
-                .min_by(|x, y| back(*x.1).total_cmp(&back(*y.1)))
-                .map(|(j, _)| j);
+            let round = total.max(f64::MIN_POSITIVE);
+            let back = |at: f64| (b - at).rem_euclid(round);
+            let length = before.get(i + 1).copied().unwrap_or(total) - b;
+            let last = if length > MIN_EDGE {
+                // how far its middle is past the end of a piece, either way round
+                let past = |(at, piece): (&f64, &Piece)| {
+                    let off = (b + 0.5 * length - at).rem_euclid(round);
+                    off.min(round - off) - 0.5 * piece.length()
+                };
+                let on = middles.iter().zip(&p.pieces).map(past).enumerate();
+                on.min_by(|x, y| x.1.total_cmp(&y.1)).map(|(j, _)| j)
+            } else {
+                middles
+                    .iter()
+                    .enumerate()
+                    .min_by(|x, y| back(*x.1).total_cmp(&back(*y.1)))
+                    .map(|(j, _)| j)
+            };
             if let Some(f) = last.and_then(|j| from.get_mut(j)) {
                 f.push(i);
             }
@@ -1750,15 +2020,7 @@ pub(super) fn nearest(pieces: &[Piece], before: &[f64], q: Point2, tie: f64) -> 
 /// the piece's nearest point and the length of the piece before it.
 fn landing(p: &Piece, q: Point2) -> (f64, f64) {
     let t = match *p {
-        Piece::Line { a, b } => {
-            let d = b - a;
-            let l2 = d.dot(d);
-            if l2 > 0.0 {
-                ((q - a).dot(d) / l2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        }
+        Piece::Line { a, b } => scx_num::line::nearest_on_segment_2d(q, a, b).1,
         Piece::Arc { c, from, sweep, .. } => {
             let d = q - c;
             let ang = fmath::atan2(d.y, d.x);

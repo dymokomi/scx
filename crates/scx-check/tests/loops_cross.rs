@@ -41,7 +41,7 @@ fn recorded(mm: f64) -> Option<Arc<Recorded>> {
 }
 
 /// A sheet of one face, built edge by edge.
-struct Sheet {
+pub(crate) struct Sheet {
     d: Draft,
     v: Vec<VertexId>,
     /// Every edge gets this recorded accuracy.
@@ -104,17 +104,17 @@ impl Sheet {
     }
 
     /// The closed polygons through the vertices given by index.
-    fn polygons(mut self, rings: &[&[usize]]) -> Brep {
+    pub(crate) fn polygons(mut self, rings: &[&[usize]]) -> Brep {
         let loops: Vec<Vec<Use>> = rings.iter().map(|r| self.ring(r)).collect();
         self.on(&plane(), &loops)
     }
 }
 
-fn plane() -> Surface {
+pub(crate) fn plane() -> Surface {
     Surface::Plane(Plane::new(Frame::WORLD))
 }
 
-fn flat(points: &[[f64; 2]]) -> Sheet {
+pub(crate) fn flat(points: &[[f64; 2]]) -> Sheet {
     Sheet::new(&points.iter().map(|&[x, y]| [x, y, 0.0]).collect::<Vec<_>>())
 }
 
@@ -432,6 +432,38 @@ fn arcs_that_leave_a_vertex_almost_together_are_clear() {
         let close = s.line(1, 2);
         let body = s.on(&plane(), &[vec![(a.0, Sense::Reversed), close, b]]);
         clean(&body);
+    }
+}
+
+/// A lens `wide` at its middle between two arcs of one radius over a chord `long`, their centres on either side.
+fn lens(long: f64, wide: f64) -> Brep {
+    let (half, sag) = (0.5 * long, 0.5 * wide);
+    let r = (half * half + sag * sag) / (2.0 * sag);
+    let (up, a) = (0.25 * TAU, fmath::asin(half / r));
+    let mut s = flat(&[[0.0, 0.0], [long, 0.0]]);
+    let low = s.arc([half, r - sag, 0.0], r, -up - a, -up + a, 0, 1);
+    let high = s.arc([half, sag - r, 0.0], r, up - a, up + a, 1, 0);
+    s.on(&plane(), &[vec![low, high]])
+}
+
+/// Centres far off add to what a width may be short of the resolution by and still count as it, by their own
+/// rounding and no more: up to 1e8 off, a lens a tenth of the resolution wide, or nine tenths, is still named, and
+/// one of the resolution stands.
+#[test]
+fn far_centres_hide_no_lens_thinner_than_the_resolution() {
+    for long in [0.77, 20.0] {
+        for (wide, named) in [(1e-6, true), (9e-6, true), (1e-5, false), (1.1e-5, false)] {
+            let f = with(&lens(long, wide), |b, cx| {
+                check(b, cx, Scope::Full).unwrap()
+            });
+            let one = |x: &Finding| matches!(x, Finding::EdgesWithinCoincidence { .. });
+            let what = format!("{long}, {wide:e}: {:?} {:?}", f.list, f.undecided);
+            assert_eq!(f.list.iter().any(one), named, "{what}");
+            assert!(
+                named || f.list.is_empty() && f.undecided.is_empty(),
+                "{what}"
+            );
+        }
     }
 }
 
@@ -1069,7 +1101,7 @@ fn a_boundary_that_runs_back_along_an_arc_is_an_overlap() {
 
 /// A cubic from (0, 0) to (4, 0) over `y = 0`: with its inner poles swapped about it makes a
 /// loop of its own.
-fn looped(inner: [f64; 2]) -> Brep {
+pub(crate) fn looped(inner: [f64; 2]) -> Brep {
     let mut s = flat(&[[0.0, 0.0], [4.0, 0.0], [4.0, -3.0], [0.0, -3.0]]);
     let c = cubic([[0.0, 0.0], [inner[0], 4.0], [inner[1], 4.0], [4.0, 0.0]]);
     let e = s.edge(c, 0.0, 1.0, 0, 1);

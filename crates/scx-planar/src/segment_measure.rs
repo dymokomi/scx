@@ -9,18 +9,20 @@
 //! | `Seg::split_at(t)` (sheet metal) | [`Segment::split_at`], [`Segment::part`] | same kind; a circle's part is an arc |
 //! | `Seg2Geom::length` (16 x 5 Gauss-Legendre), `Seg::length(tol) -> Measure` | [`Segment::length`] | an enclosure, not a bare number |
 
+use core::convert::Infallible;
 use core::f64::consts::{FRAC_PI_2, TAU};
 
 use scx_num::certified::gamma;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::{Extent2d, Hull2d};
 use scx_num::interval::Ivl;
+use scx_num::quadrature::gauss_legendre;
 use scx_num::vector2d::{Point2, UnitVec2, Vec2};
 
 use crate::Segment;
 use crate::cert::{IP, Iv};
 use crate::ellipse_arc::EllipseArc2;
-use crate::region::{Loop, Place, Region};
+use crate::region::{Loop, Place, Polycurve, Region};
 
 /// The most pieces [`Segment::length`] halves a curve into (sheet metal's `MAX_LENGTH_PIECES`).
 const MAX_LENGTH_PIECES: usize = 1 << 12;
@@ -616,7 +618,9 @@ impl Segment {
                 // x^2 y' is of degree 3n - 1: a rule of k points is exact to 2k - 1
                 let rule = gauss_legendre((3 * degree).div_ceil(2) + 1);
                 let (mut area, mut mx, mut my) = (0.0, 0.0, 0.0);
-                for (s, w) in rule {
+                for (x, w) in rule {
+                    // from [-1, 1] to the segment's own [0, 1]
+                    let (s, w) = (0.5 + 0.5 * x, 0.5 * w);
                     let q = self.point_at(s) - o;
                     let d = self.derivative_at(s);
                     area += w * 0.5 * q.cross(d);
@@ -647,34 +651,55 @@ fn minus_sin(d: f64) -> f64 {
     }
 }
 
-/// The `n`-point Gauss-Legendre rule on `[0, 1]`: nodes and weights, each node a root of
-/// the Legendre polynomial by Newton's method from its asymptotic guess.
-fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
-    let mut out = Vec::with_capacity(n);
-    #[allow(clippy::cast_precision_loss, reason = "n is at most 20")]
-    let nf = n as f64;
-    for i in 1..=n {
-        #[allow(clippy::cast_precision_loss, reason = "i is at most 20")]
-        let mut x =
-            scx_num::fmath::sin_cos(core::f64::consts::PI * (i as f64 - 0.25) / (nf + 0.5)).1;
-        let mut dp = 1.0;
-        for _ in 0..100 {
-            let (mut p0, mut p1) = (1.0, x);
-            for j in 2..=n {
-                #[allow(clippy::cast_precision_loss, reason = "j is at most 20")]
-                let jf = j as f64;
-                (p0, p1) = (p1, ((2.0 * jf - 1.0) * x * p1 - (jf - 1.0) * p0) / jf);
-            }
-            dp = nf * (x * p1 - p0) / (x * x - 1.0);
-            let dx = p1 / dp;
-            x -= dx;
-            if dx.abs() < 1e-16 {
-                break;
-            }
-        }
-        out.push((0.5 * (1.0 - x), 1.0 / ((1.0 - x * x) * dp * dp)));
+/// The signed area and first moment about `o` of `segments` ([`Segment::sector_moment`] summed).
+fn moment_of(segments: &[Segment], o: Point2) -> Option<(f64, Vec2)> {
+    let mut area = 0.0;
+    let mut m = Vec2::ZERO;
+    for s in segments {
+        let (a, v) = s.sector_moment(o)?;
+        area += a;
+        m += v;
     }
-    out
+    Some((area, m))
+}
+
+/// The centroid of the area `segments` enclose; `None` for none.
+fn centroid_of(segments: &[Segment]) -> Option<Point2> {
+    let o = segments.first()?.start();
+    let (area, m) = moment_of(segments, o)?;
+    let c = o + m * (1.0 / area);
+    (area != 0.0 && c.is_finite()).then_some(c)
+}
+
+impl Polycurve {
+    /// The centroid of the area it encloses, as [`Loop::centroid`], and an allowance for its
+    /// rounding (mm); for an open one, of the area between it and the chord back from its end to
+    /// its start ([`Polycurve::signed_area`]). `None` for one that encloses no area.
+    ///
+    /// The allowance grows with the number of terms: with `reach` the chain's length, no point of
+    /// it is farther from its first, so no term of the area is more than `reach` squared and none
+    /// of the moment more than `reach` cubed, and each is let be off by 256 units of rounding of
+    /// that, a curve's by that for each pair of its control points. It is an estimate made to be
+    /// too large, not a proof.
+    #[must_use]
+    pub fn centroid_within(&self) -> Option<(Point2, f64)> {
+        let o = self.segments().first()?.start();
+        let c = centroid_of(self.segments())?;
+        let (area, _) = moment_of(self.segments(), o)?;
+        let reach: f64 = self.segments().iter().map(Segment::length_bound).sum();
+        let terms: f64 = (self.segments().iter())
+            .map(|s| match s {
+                Segment::Cubic { .. } => 16.0,
+                #[allow(clippy::cast_precision_loss, reason = "a count of control points")]
+                Segment::Bezier(b) => (b.controls().len() as f64) * (b.controls().len() as f64),
+                _ => 1.0,
+            })
+            .sum();
+        let off = gamma(256) * terms * reach * reach;
+        let left = area.abs() - off;
+        let by = off * (reach + (c - o).length()) / left;
+        Some((c, if left > 0.0 { by } else { f64::INFINITY }))
+    }
 }
 
 impl Loop {
@@ -694,14 +719,7 @@ impl Loop {
 
     /// Its signed area and first moment about `o` ([`Segment::sector_moment`] summed).
     fn moment(&self, o: Point2) -> Option<(f64, Vec2)> {
-        let mut area = 0.0;
-        let mut m = Vec2::ZERO;
-        for s in self.segments() {
-            let (a, v) = s.sector_moment(o)?;
-            area += a;
-            m += v;
-        }
-        Some((area, m))
+        moment_of(self.segments(), o)
     }
 
     /// The centroid of the area it encloses, from the exact area moments of its segments
@@ -709,10 +727,7 @@ impl Loop {
     /// encloses no area.
     #[must_use]
     pub fn centroid(&self) -> Option<Point2> {
-        let o = self.segments().first()?.start();
-        let (area, m) = self.moment(o)?;
-        let c = o + m * (1.0 / area);
-        (area != 0.0 && c.is_finite()).then_some(c)
+        centroid_of(self.segments())
     }
 }
 
@@ -740,25 +755,58 @@ impl Region {
     /// and which falls back to the centroid). `None` when no candidate is proved inside.
     #[must_use]
     pub fn interior_point(&self) -> Option<Point2> {
+        let Ok(found) = self.interior_point_until(|| Ok::<_, Infallible>(()));
+        found
+    }
+
+    /// [`Region::interior_point`] for a caller that pays for its work: `go_on` is asked for each segment, chord
+    /// and candidate's segment before it is read.
+    ///
+    /// # Errors
+    ///
+    /// The one `go_on` gives, which ends the search.
+    pub fn interior_point_until<E>(
+        &self,
+        mut go_on: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Point2>, E> {
+        let mut pay = |n: usize| (0..n).try_for_each(|_| go_on());
+        let loops = || core::iter::once(self.outer()).chain(self.holes());
+        let sides: usize = loops().map(|l| l.segments().len()).sum();
         let inside = |p: Point2| matches!(self.classify(p), Ok(Place::Inside));
+        // the centroid's moments, and its place
+        pay(2 * sides)?;
         if let Some(c) = self.centroid().filter(|c| inside(*c)) {
-            return Some(c);
+            return Ok(Some(c));
         }
+        pay(2 * sides)?;
         let mut hull = Hull2d::EMPTY;
         for s in self.outer().segments() {
-            hull.add_extent(s.bounds()?);
+            let Some(b) = s.bounds() else {
+                return Ok(None);
+            };
+            hull.add_extent(b);
         }
-        let b = hull.finish()?;
+        let Some(b) = hull.finish() else {
+            return Ok(None);
+        };
         let tol = 1e-3 * (b.max() - b.min()).length();
-        let loops: Vec<Vec<Point2>> = core::iter::once(self.outer())
-            .chain(self.holes())
-            .map(|l| l.polyline(tol))
-            .collect::<Option<_>>()?;
+        for s in loops().flat_map(Loop::segments) {
+            let Some(chords) = s.chord_count(tol) else {
+                return Ok(None);
+            };
+            pay(chords as usize)?;
+        }
+        let lines: Option<Vec<Vec<Point2>>> = loops().map(|l| l.polyline(tol)).collect();
+        let Some(lines) = lines else {
+            return Ok(None);
+        };
+        let points: usize = lines.iter().map(Vec::len).sum();
         let (y0, y1) = (b.y_min(), b.y_max());
         for k in 1..16_u32 {
             let y = y0 + (y1 - y0) * f64::from(k) / 16.0;
+            pay(points)?;
             let mut xs = Vec::new();
-            for pl in &loops {
+            for pl in &lines {
                 let next = pl.iter().skip(1).chain(pl.first());
                 for (a, c) in pl.iter().zip(next) {
                     if (a.y > y) != (c.y > y) {
@@ -770,12 +818,13 @@ impl Region {
             for w in xs.chunks(2) {
                 if let [a, c] = *w {
                     let p = Point2::new(0.5 * (a + c), y);
+                    pay(sides)?;
                     if inside(p) {
-                        return Some(p);
+                        return Ok(Some(p));
                     }
                 }
             }
         }
-        None
+        Ok(None)
     }
 }

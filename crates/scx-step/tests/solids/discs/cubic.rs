@@ -197,18 +197,17 @@ fn invalid_cut_unproved_wall_and_work_limit() {
         ),
         "{why:?}"
     );
+    // The radius of curvature goes to nothing at a cusp.
     let cusp = [[-1., 3., 0.], [1., -1., 0.], [-1., -1., 0.], [1., 3., 0.]];
     let why = why_not(&file(cusp, 0.1, [2., 6.]));
-    assert!(
-        matches!(
-            why,
-            BuildError::Directrix {
-                cause: DirectrixFault::Wall,
-                ..
-            }
-        ),
-        "{why:?}"
-    );
+    let BuildError::Directrix {
+        cause: DirectrixFault::Tight(told),
+        ..
+    } = why
+    else {
+        panic!("{why:?}")
+    };
+    assert!(told < 1e-5, "{told}");
     assert_eq!(why.kind(), ErrorKind::Refused);
     let ex = exchange(&file(ARCH, 1., [2., 6.]));
     let read = scx_step::read(&ex, &ReadOptions::default()).unwrap();
@@ -307,7 +306,8 @@ fn an_arch_in_two_sizes() {
 }
 
 /// A short straight one takes any disc, and a replica far out leans a wide one by more than its wall is
-/// off: that is said, or refused. Farther out the loft of the widest ones refuses first.
+/// off: that is said, or refused. Farther out the loft of the widest ones refuses first: its wall runs
+/// back through an end, and so does the one made in its place.
 #[test]
 fn a_wide_disc_along_a_short_cubic_far_out() {
     let points = [0., 0.06, 0.14, 0.2].map(|x| [x, 0., x]);
@@ -326,7 +326,11 @@ fn a_wide_disc_along_a_short_cubic_far_out() {
                 }
                 Err(why) => {
                     assert!(wide > 1., "{far} {wide}: {why:?}");
-                    let known = ["step_directrix_unsure", "loft_back_through_end"];
+                    let known = [
+                        "step_directrix_unsure",
+                        "loft_back_through_end",
+                        "loft_no_sound_wall",
+                    ];
                     assert!(known.contains(&why.name()), "{far} {wide}: {why:?}");
                 }
             }
@@ -345,14 +349,14 @@ fn a_straight_cubic_and_equal_weights() {
         assert!((measure(&body).volume - volume).abs() < 1e-7 * volume);
     }
     let why = why_not(&file([0., 4., -1., 3.].map(|x| [x, 0., 0.]), 0.5, [2., 6.]));
-    let wall = matches!(
-        why,
-        BuildError::Directrix {
-            cause: DirectrixFault::Wall,
-            ..
-        }
-    );
-    assert!(wall, "{why:?}");
+    let BuildError::Directrix {
+        cause: DirectrixFault::Corner(turn),
+        ..
+    } = why
+    else {
+        panic!("{why:?}")
+    };
+    assert!((turn - PI).abs() < 1e-9, "{turn}");
     let mut d = Drawing::new(PLAIN);
     let list = d.list(&ARCH);
     let path = d.add(&format!(

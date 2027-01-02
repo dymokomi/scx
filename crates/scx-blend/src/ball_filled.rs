@@ -906,7 +906,7 @@ pub(crate) fn blend(
         }),
         Err(e) => Err(e),
     };
-    cx.scratch.note_charged(budget.used());
+    cx.scratch.note_charged(budget.uncounted());
     let Some(Caps {
         filled: found,
         gone,
@@ -953,6 +953,7 @@ pub(crate) fn named(asks: &[BlendAsk], rounds: &[(EdgeId, FaceId, MadeBlend)]) -
         .filter_map(|(chain, (ask, edge))| {
             let &(face, blend) = on.get(&edge)?;
             Some(MadeFace {
+                wedge: None,
                 face,
                 edge,
                 chain,

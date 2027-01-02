@@ -52,6 +52,7 @@ use scx_curve::{Circle, Curve, Line};
 use scx_num::budget::{Budget, Exhausted, Stopped};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
+use scx_num::extent3d::Extent3d;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::{Length, Resolution};
 use scx_num::vector2d::Point2;
@@ -402,16 +403,9 @@ fn vec3(p: Point3) -> Vec3 {
 }
 
 fn extent(body: &Brep) -> f64 {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for v in body.vertices() {
-        let p = v.point().to_array();
-        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
-            *l = l.min(x);
-            *h = h.max(x);
-        }
-    }
-    let d = Vec3::new(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-    if d.is_finite() { d.length() } else { 0.0 }
+    let size = Extent3d::hull(body.vertices().map(scx_brep::Vertex::point)).map(|b| b.size());
+    // a side past every number gives no size, so nothing is near
+    size.filter(|d| d.is_finite()).map_or(0.0, Vec3::length)
 }
 
 /// The planar face of `body` at `at`, read as a rim.
@@ -580,9 +574,7 @@ fn profile(frame: &Frame, pieces: &[Piece]) -> Vec<Segment> {
 /// [`LipCause`]: sizes that are not finite and positive ([`Size`](LipCause::Size)), a body
 /// that is not one shell, no planar face at `at`, a face that is no rim, a rim edge that is
 /// not a line or a circular arc, an offset the loop cannot take, and a footprint that is
-/// not a region. A footprint with a side of just the resolution is none yet
-/// ([`Profile`](LipCause::Profile), row PF11884), though [`raise_band`] raises that band where
-/// its corners round to no less.
+/// not a region.
 pub fn rim_band(
     body: &Brep,
     at: Point3,
@@ -841,9 +833,9 @@ fn band_on(
     // lines and arcs, loops within `tol` (from the body's size) meeting.
     let plane = Frame::new(lip.at, n, r.x).ok_or_else(|| sel(LipCause::NoFace))?;
     let (far, other_loop) = (profile(&plane, &moved), profile(&plane, &other_pieces));
-    // A far edge that crosses or touches itself bounds no band (across a neck, say). A region has
-    // no side and no gap of just the resolution and a band may: they are asked for less by what
-    // the corners' coordinates round to, and no more.
+    // A far edge that crosses or touches itself bounds no band (across a neck, say). A side of just
+    // the resolution stays (PF11884). A region allows for the rounding of the side's own place, but
+    // the corners here are moved ones: it is asked for less by what those round to, and no more.
     let reach = moved.iter().map(|p| p.a.length()).fold(size, f64::max);
     let grain = (64.0 * f64::EPSILON * reach).min(1e-6 * least);
     let hair =

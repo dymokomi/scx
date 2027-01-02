@@ -612,11 +612,12 @@ fn boss(
         Some((normal, frame, footprint(l, &frame, normal, zone))),
         footbox,
     );
-    let how = (size, true, false);
+    let how = (size, true, false, false);
     match feature(
         body,
         support,
         (which, &rim, true),
+        None,
         asked,
         foot,
         how,

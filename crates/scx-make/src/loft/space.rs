@@ -70,6 +70,7 @@ use std::sync::Arc;
 use scx_curve::{Curve, CurveError, Foot};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
+use scx_num::line::nearest_on_segments;
 use scx_num::units::Accuracy;
 use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_nurbs::{CompatibleCurves, KnotVector, NurbsCurve};
@@ -85,10 +86,11 @@ use super::error::{LoftDefect, LoftError, LoftRefusal};
 use super::free::GAUSS_8;
 use super::grid::{Cap, Cells, Flat, Grid, Points, cap_face, finish_solid};
 use super::guide::{
-    Around, Rounds, Start, WireAt, any_lean, check_tolerance, paid, pay, rail_corners, rounds,
-    smooth_corners, turned_sections, turned_skin, wide_step,
+    Around, Rounds, Skins, Start, WireAt, any_lean, check_tolerance, paid, pay, rail_corners,
+    rounds, smooth_corners, turned_sections, turned_skin, wide_step,
 };
 use super::held::HeldSections;
+use super::rail_turns::{Along, COARSE, Walls};
 use super::rails::{
     Anchor, MAX_RAILS, Met, Parts, Railed, Reach, centroid, centroid_by, direction_at, in_slab,
     loft_side, may_straddle, met_on, one_way, owe_choices, section_normals, slab_between,
@@ -145,11 +147,20 @@ pub fn loft_rails_space(
     ends: SpaceEnds,
     cx: &mut Cx<'_>,
 ) -> Result<Made<SpaceLoft>, MakeError> {
-    loft_rails_space_by(sections, rails, fit, tolerance, ends, LoftRules::new(), cx)
+    loft_rails_space_by(
+        sections,
+        rails,
+        fit,
+        tolerance,
+        ends,
+        LoftRules::as_saved(),
+        cx,
+    )
 }
 
 /// [`loft_rails_space`] by `rules`: [`LoftRules::weighted_spacing`] spaces its wires and
-/// [`LoftRules::leaning_stations`] is for three rails or more.
+/// [`LoftRules::leaning_stations`] is for three rails or more, and
+/// [`LoftRules::mitre_chords`] follows a winding rail to a pipe's mitre.
 ///
 /// # Errors
 ///
@@ -164,6 +175,7 @@ pub fn loft_rails_space_by(
     rules: LoftRules,
     cx: &mut Cx<'_>,
 ) -> Result<Made<SpaceLoft>, MakeError> {
+    rules.check()?;
     let mut budget = cx.budget();
     let doc = *cx.doc;
     let made = held(
@@ -207,7 +219,7 @@ pub struct SpaceLoft {
     pub skin: SpaceSkin,
     /// How it was made and proved.
     pub certificate: LoftCertificate,
-    /// The sections of a tube along one rail that may stand across a corner of it, run through smooth
+    /// The sections along one rail that may stand across a corner of it, run through smooth
     /// ([`SectionMayStraddleCorner`](scx_brep::op::WarningKind::SectionMayStraddleCorner)).
     pub warnings: Vec<Warning>,
 }
@@ -413,7 +425,10 @@ fn held(
     // certificate (`through`).
     // perf: only for sections not already on one knot vector: their lengths, and each knot's
     // removal tried once.
-    let Unified { curves, moved } = unify_column(&curves)?;
+    let Unified {
+        mut curves,
+        mut moved,
+    } = unify_column(&curves)?;
     if ends == SpaceEnds::Capped {
         let last = sections.len() - 1;
         let no_cap = [0, last]
@@ -486,6 +501,8 @@ fn held(
     )?;
     let planes: Vec<Option<Vec3>> = drawn.iter().map(|p| p.map(|(_, n)| n)).collect();
     let normals = section_normals(&planes, |k| direction_at(&plain, &v, k))?;
+    let mut planes = planes;
+    let mut normals = normals;
     let any_space = sections.iter().any(|s| s.plane.is_none());
     let reach = Reach::new(res, tolerance);
     let mut anchors = Vec::with_capacity(rails.len());
@@ -587,25 +604,116 @@ fn held(
             a.u = (a.u - s).rem_euclid(1.0);
         }
     }
-    // A tube turns a corner where a rail does, and so do its plain rows ([`guide`](super::guide)).
+    // Where the one rail turns between two sections, sections are laid in ([`rail_turns`](super::rail_turns)).
+    let mut v = v;
+    let mut rows = None;
+    if let ([rail], [per]) = (rails, anchors.as_mut_slice()) {
+        let met: Vec<f64> = per.iter().map(|a| a.t).collect();
+        let tol = tolerance.length().mm();
+        if any_lean(&normals) {
+            let middles = middles(&curves, budget, stop)?;
+            if let Some(refusal) = wide_step(rail, &met, &normals, &middles, tol, budget, stop)? {
+                return Err(LoftError::Refused(refusal).into());
+            }
+        }
+        if !rules.weighted_spacing {
+            rows = Along {
+                mitre_chords: (rules.mitre_chords && closed && fit == RailFit::Scale)
+                    .then_some(Walls::Fitted(tol)),
+                rail,
+                met: &met,
+                planes: &planes,
+                curves: &compatible,
+                tol,
+                res,
+                up: None,
+            }
+            .rows(budget, stop)?;
+        }
+        if let Some(found) = &rows {
+            compatible = found.curves(&compatible)?;
+            // The last circle drawn again as the first brought there: the rail is at one place on both.
+            if let Some(paired) = found.paired()
+                && let (Some(c), [first, .., last]) = (curves.last_mut(), per.as_mut_slice())
+            {
+                *c = paired.curve.clone();
+                last.u = first.u;
+                moved += paired.off;
+            }
+            for (k, laid) in found.laid() {
+                let c = compatible
+                    .curve(*k)
+                    .ok_or(LoftError::Defect(LoftDefect::Matching))?;
+                let point = point_at(rail, laid.t)?;
+                let foot = nearest(&Curve::Nurbs(Arc::new(c.clone())), point, budget, stop)?;
+                let hit = Hit {
+                    t: laid.t,
+                    point,
+                    foot,
+                };
+                let foot = if closed {
+                    on_seam(&c, &hit, res)?
+                } else {
+                    foot
+                };
+                reach
+                    .meet(0, *k, foot.distance)
+                    .map_err(|e| found.named(e))?;
+                let k = (*k).min(per.len());
+                per.insert(
+                    k,
+                    Anchor {
+                        t: laid.t,
+                        u: foot.at,
+                        on: foot.point,
+                        nudge: foot.point - point,
+                    },
+                );
+                planes.insert(k, Some(laid.normal));
+                normals.insert(k, laid.normal);
+                // The skin's own way over the whole loft can go back along a short leg of a wide bend, and
+                // faces that leg's section backwards. Both legs lean less than a right angle from the mitre.
+                if laid.winding.is_some() {
+                    for n in &mut normals {
+                        if n.dot(laid.normal) < 0.0 {
+                            *n = -*n;
+                        }
+                    }
+                }
+                curves.insert(k, c);
+            }
+            v = chord_lengths(&compatible, false, rules, stop)?;
+            plain = skin_of(&compatible, &v, &[])?.surface;
+        }
+    }
+    let through = |e: LoftError| match &rows {
+        Some(rows) => rows.named(e),
+        None => e,
+    };
+    // A tube turns a corner where a rail does, and so do its plain rows ([`guide`](super::guide)). Those of a
+    // sheet that goes round with its one rail do too, though its one face runs smooth through the stations
+    // beside the corner: smooth themselves, they bow the straight runs up to it.
+    let turns = closed || (rails.len() == 1 && any_lean(&normals) && !rules.weighted_spacing);
     let mut shares = Vec::new();
     let mut warnings = Vec::new();
-    if closed {
+    if turns {
         let met = |rail: usize, k: usize| anchors.get(rail)?.get(k).map(|a: &Anchor| a.t);
         let tol = tolerance.length().mm();
-        shares = turned_sections(rails, v.len(), met, tol, budget, stop)?;
+        shares = turned_sections(rails, rows.as_ref(), v.len(), met, tol, budget, stop)?;
         if let ([rail], [met]) = (rails, anchors.as_slice()) {
             let met: Vec<f64> = met.iter().map(|a| a.t).collect();
             if any_lean(&normals) {
                 let middles = middles(&curves, budget, stop)?;
-                let step = wide_step(rail, &met, &normals, &middles, tol, budget, stop)?;
-                if let Some(refusal) = step {
-                    return Err(LoftError::Refused(refusal).into());
-                }
                 let turned: Vec<usize> = shares.iter().map(|&(k, _)| k).collect();
-                let smooth =
-                    smooth_corners(rail, &met, &normals, &middles, &turned, tol, budget, stop)?;
-                warnings.extend(smooth.into_iter().map(may_straddle));
+                let shown = if rows.is_some() { COARSE * tol } else { tol };
+                let smooth = smooth_corners(
+                    rail, &met, &normals, &middles, &turned, tol, shown, budget, stop,
+                )?;
+                let named = smooth.into_iter().filter_map(|k| match &rows {
+                    Some(rows) => rows.section(k),
+                    None => Some(k),
+                });
+                warnings.extend(named.map(may_straddle));
             }
         }
         if !shares.is_empty() {
@@ -613,30 +721,43 @@ fn held(
         }
     }
     // Equal neighbours keep their shape between them ([`held`](super::held)).
+    let legs = rows.as_ref().map_or(Vec::new(), |r| r.legs().to_vec());
     let keeps = if rules.weighted_spacing {
         None // they are held by the spacing along the rails
     } else {
-        HeldSections::of(&compatible, &v, &shares, budget, stop)?
+        HeldSections::of(&compatible, &v, &shares, &legs, budget, stop)?
     };
     if let Some(keeps) = &keeps {
         plain = keeps.plain(&compatible, &v, budget, stop)?.surface;
     }
     let corners = match (rails, anchors.as_slice()) {
-        ([rail], [met]) if closed => {
+        ([rail], [met]) if turns => {
             let met: Vec<f64> = met.iter().map(|a| a.t).collect();
-            rail_corners(rail, &met, tolerance.length().mm(), budget, stop)?
+            rail_corners(
+                rail,
+                rows.as_ref(),
+                &met,
+                tolerance.length().mm(),
+                budget,
+                stop,
+            )?
         }
         _ => Vec::new(),
     };
-    let lay = |curves: &CompatibleCurves<3>, _: &Rolled| -> Result<At, LoftError> {
+    let lay = |curves: &CompatibleCurves<3>, _: &Rolled, _: &mut Budget| -> Result<At, LoftError> {
         let v = chord_lengths(curves, false, rules, stop)?;
         let skin = skin_of(curves, &v, &[])?;
         Ok((v, skin, None))
     };
     let guides = Railed::of(
         Parts {
+            winding: rows
+                .as_ref()
+                .and_then(|r| Some(r.laid().first()?.1.winding.as_ref()?.legs)),
             drawn: planes.iter().map(Option::is_some).collect(),
             corners,
+            turned: (rows.is_some() || turns && !closed).then(|| shares.clone()),
+            legs,
             rails,
             crossed,
             plain,
@@ -646,18 +767,20 @@ fn held(
             fit,
             pieces: 1,
             closed,
-            sections: sections.len(),
+            sections: v.len(),
             res,
             within: reach.within,
             held,
             free: true,
             rules,
+            plainly: false,
         },
         &compatible,
         &lay,
         budget,
         stop,
-    )?;
+    )
+    .map_err(through)?;
     let count = v.len();
     let mut start = Vec::with_capacity(count);
     for (k, &vk) in v.iter().enumerate() {
@@ -698,13 +821,24 @@ fn held(
         start,
         1.0,
         &guides,
+        Skins::Guided,
         tolerance,
         &skin,
         around,
         rules.weighted_spacing.then_some(&spacing),
         budget,
         stop,
-    )?;
+    )
+    .map_err(through)?;
+    if let Some(rows) = &rows {
+        let given = |k: usize| rows.section(k).is_some();
+        done.sections = core::mem::take(&mut done.sections)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, v)| given(k).then_some(v))
+            .collect();
+        // (what is held was read before any section was laid in: it names those given)
+    }
     if moved > 0.0 {
         done.skinned.through = (done.skinned.through + moved).next_up();
     }
@@ -1344,8 +1478,8 @@ pub struct SegmentsNearest {
 }
 
 /// The nearest points of the segments `p0 p1` and `q0 q1`: the share along the first, and
-/// their distance (Ericson, Real-Time Collision Detection §5.1.9). Where the segments are
-/// parallel the share is the one from the first's start (any share on the overlap is
+/// their distance ([`nearest_on_segments`]). Where the segments are parallel the share is the
+/// one from the first's start, unless rounding hides that they are (any share on the overlap is
 /// nearest); a segment of no length is its point.
 ///
 /// Public for SolidCraft's guide-rail lofts (kernel `loft_rails`: `rail_points` and
@@ -1353,38 +1487,10 @@ pub struct SegmentsNearest {
 /// pin's `sweep::railed::segment_segment_closest`; the space loft's rail stations use it here.
 #[must_use]
 pub fn segment_nearest(p0: Point3, p1: Point3, q0: Point3, q1: Point3) -> SegmentsNearest {
-    let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
-    let (a, e, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
-    let (s, t) = if a <= f64::MIN_POSITIVE && e <= f64::MIN_POSITIVE {
-        (0.0, 0.0)
-    } else if a <= f64::MIN_POSITIVE {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(r);
-        if e <= f64::MIN_POSITIVE {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s = if denom > 0.0 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
+    let [s, t] = nearest_on_segments([p0, p1], [q0, q1]);
     SegmentsNearest {
         along: s,
-        distance: (p0 + d1 * s).distance(q0 + d2 * t),
+        distance: (p0 + (p1 - p0) * s).distance(q0 + (q1 - q0) * t),
     }
 }
 

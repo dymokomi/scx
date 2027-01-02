@@ -6,8 +6,6 @@
 //! the stretches inside it are the [`Near`]s, and the curve may meet the seam in those and nowhere
 //! else. Each is then one place, an end's own, a run along the line, off the piece, or undecided.
 
-use std::sync::OnceLock;
-
 use scx_curve::{Curve, Curve2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
@@ -18,8 +16,14 @@ use scx_nurbs::Approach;
 
 use super::{
     CLOSE, COPIES, CUTS, Contacts, EndOn, Event, FLAT, Halt, Line, MORE, OnWall, ROUGH_CUTS, RUN,
-    STEPS, SeamPiece, Stand, Turn, part, part_over, root, rounding, sign, spread, turned_back,
+    STEPS, SWEEP, SeamPiece, Speeds, Stand, Turn, part, part_over, root, rounding, sign, spread,
+    turned_back,
 };
+
+mod gaps;
+mod grazes;
+
+pub(super) use gaps::Gaps;
 
 /// Parts a stretch is measured in.
 const PARTS: u32 = 16;
@@ -89,6 +93,8 @@ struct Near {
     /// The lowest place seen: its parameter and `|d|`.
     low: [f64; 2],
     band: f64,
+    /// Whether it is known to be one place however far its hits are apart ([`Walk::grazes`]).
+    one: bool,
 }
 
 /// One curve read against one copy of a seam's line.
@@ -105,9 +111,9 @@ pub(super) struct Walk<'a> {
     /// Whether the pcurves are read in the chart alone: only what rounding leaves counts as on the line.
     pub chart: bool,
     /// Stretches with a closer bound of their own ([`Walk::measured`]).
-    pub tight: Vec<([f64; 2], f64)>,
-    /// Set once the wall's speed is sampled in this reading.
-    pub sampled: &'a OnceLock<()>,
+    pub tight: Gaps,
+    /// The wall's speeds shared by all copies of the line in this reading.
+    pub speeds: &'a Speeds<'a>,
 }
 
 /// `pcurve`'s knot strictly inside `[a, b]` nearest its middle.
@@ -153,7 +159,7 @@ impl Walk<'_> {
 
     /// [`SeamPiece::step`], in this reading.
     fn step(&self, k: usize, x: Ivl) -> f64 {
-        self.piece.step(k, x, self.sampled)
+        self.piece.step(k, x, self.speeds.sampled)
     }
 
     /// The rounding of `d`.
@@ -167,7 +173,7 @@ impl Walk<'_> {
             return self.rounding();
         }
         let c = c.hull(Ivl::from(self.at));
-        let whole = self.piece.speed(self.line.across, c, w, self.sampled).whole;
+        let whole = self.speeds.over(c, w).whole;
         let flat = if whole > 0.0 {
             self.piece.reach * FLAT / whole
         } else {
@@ -178,8 +184,7 @@ impl Walk<'_> {
 
     /// How far the curve may stand from its pcurve over `[a, b]`: the least bound known.
     fn gap_over(&self, a: f64, b: f64) -> f64 {
-        let held = |([x, y], g): &([f64; 2], f64)| (*x <= a && b <= *y).then_some(*g);
-        self.tight.iter().filter_map(held).fold(self.gap, f64::min)
+        self.tight.least(a, b, self.gap)
     }
 
     /// A proved bound on how far the curve stands from its pcurve's point on the wall over
@@ -257,7 +262,7 @@ impl Walk<'_> {
         let steps = if self.chart {
             0.0
         } else {
-            let [u, v] = self.piece.steps(self.sampled);
+            let [u, v] = self.piece.steps(self.speeds.sampled);
             Ivl::from(u).add_ulp(Ivl::from(v)).hi
         };
         // However small a step is, a curve as near the line as that may cross at the cut unseen.
@@ -265,7 +270,6 @@ impl Walk<'_> {
             return exact;
         }
         let k = self.line.across;
-        let speed = |c: Ivl, w: Ivl| self.piece.speed(k, c, w, self.sampled);
         let far = |sum: Ivl, least: f64| {
             if least > 0.0 {
                 (sum / Ivl::from(least)).hi
@@ -273,7 +277,7 @@ impl Walk<'_> {
                 f64::INFINITY
             }
         };
-        let first = speed(c, w);
+        let first = self.speeds.over(c, w);
         let most = gap.add_ulp(Ivl::from(steps));
         let (dc, dw) = (2.0 * far(most, first.off.lo), 2.0 * far(most, first.along));
         let mut out = Band {
@@ -292,7 +296,7 @@ impl Walk<'_> {
         if sum.hi <= 0.0 {
             return exact;
         }
-        let held = speed(c, w);
+        let held = self.speeds.over(c, w);
         let (bc, bw) = (far(sum, held.off.lo), far(sum, held.along));
         if bc < dc && bw < dw {
             (out.c, out.w) = (bc + known, bw);
@@ -319,7 +323,13 @@ impl Walk<'_> {
         if flat && (depth == 0 || long) {
             return Some((arc(a, b, Kind::Flat, band), None));
         }
-        if rough && long && depth < ROUGH_CUTS {
+        // perf: past those cuts only where its box still goes round by more than [`SWEEP`] of a turn. That
+        // refines, it bounds nothing: how often it comes to that hangs on how much the curve goes to and
+        // fro and how wide its boxes are, not on its turns alone. Each stretch is paid for, and none is
+        // cut more than [`CUTS`] times.
+        let period = self.piece.domain(k).period();
+        let sweeps = period.is_some_and(|p| c.hi - c.lo > SWEEP * p);
+        if rough && long && (depth < ROUGH_CUTS || sweeps) {
             return None;
         }
         let slope = part_over_vec(j.d[0], k);
@@ -367,13 +377,15 @@ impl Walk<'_> {
             // However long: cut finer it would say no more.
             return Some((arc(a, b, Kind::Beside, band), None));
         }
-        (!long).then_some((arc(a, b, Kind::Lost, band), None))
+        // Short and on the line all along is no less known than long.
+        let kind = if flat { Kind::Flat } else { Kind::Lost };
+        (!long).then_some((arc(a, b, kind, band), None))
     }
 
     /// The curve cut into stretches, in order.
     fn arcs(&self, budget: &mut Budget, stop: &Stop) -> Result<Vec<Arc>, Halt> {
         let over = self.rail.over;
-        let mut cuts: Vec<f64> = self.tight.iter().flat_map(|(s, _)| *s).collect();
+        let mut cuts: Vec<f64> = self.tight.all().iter().flat_map(|(s, _)| *s).collect();
         cuts.retain(|t| over.min() < *t && *t < over.max());
         cuts.push(over.min());
         cuts.sort_by(f64::total_cmp);
@@ -455,6 +467,7 @@ impl Walk<'_> {
                 lost: false,
                 low: [t, f64::INFINITY],
                 band: 0.0,
+                one: false,
             };
             before = Beside::Side(sign(db));
             match arc.kind {
@@ -608,13 +621,17 @@ impl Walk<'_> {
 
     /// Whether the curve over `[a, b]` is proved beside the piece's inside.
     fn inside(&self, a: f64, b: f64) -> bool {
+        self.inside_box([a, b], self.over(a, b))
+    }
+
+    /// [`Walk::inside`], the pcurve there in `p`.
+    fn inside_box(&self, [a, b]: [f64; 2], p: Point2<Ivl>) -> bool {
         let k = 1 - self.line.across;
-        let w = part_over(self.over(a, b), k);
+        let w = part_over(p, k);
         let [s, e] = self.line.ends();
         let period = self.piece.domain(k).period();
         let turns = period.map_or(0.0, |p| ((w.mid() - 0.5 * (s + e)) / p).round());
         let here = turned_back(w, turns, period);
-        let p = self.over(a, b);
         let more = self.line.ends_loose + self.band([a, b], part_over(p, self.line.across), w).w;
         (s + more).next_up() < here.lo && here.hi < (e - more).next_down()
     }
@@ -730,10 +747,17 @@ impl Walk<'_> {
                 arcs = self.arcs(budget, stop)?;
                 nears = self.nears(&arcs);
             }
-            let before = self.tight.len();
+            let mut new = Vec::new();
+            // Those of them that go on past the stretch at hand. Each is measured a sixteenth of its
+            // length past its end, so each is that much shorter than the one before: a few at most.
+            let mut on: Vec<([f64; 2], f64)> = Vec::new();
             for n in &nears {
                 let [a, b] = n.over;
-                let gap = self.gap_over(a, b);
+                on.retain(|([_, y], _)| b <= *y);
+                let gap = on
+                    .iter()
+                    .filter(|([x, _], _)| *x <= a)
+                    .fold(self.gap_over(a, b), |g, (_, own)| g.min(*own));
                 if gap <= 0.0 || self.one_place(a, b) {
                     continue;
                 }
@@ -746,12 +770,14 @@ impl Walk<'_> {
                 let wide = [(a - more).max(over.min()), (b + more).min(over.max())];
                 let own = self.measured(wide[0], wide[1]);
                 if own < 0.5 * gap {
-                    self.tight.push((wide, own));
+                    new.push((wide, own));
+                    on.push((wide, own));
                 }
             }
-            if self.tight.len() == before {
+            if new.is_empty() {
                 return Ok((arcs, nears));
             }
+            self.tight.add(new, budget, stop)?;
         }
         let arcs = self.arcs(budget, stop)?;
         let nears = self.nears(&arcs);
@@ -765,20 +791,22 @@ impl Walk<'_> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<(), Halt> {
-        let (arcs, mut nears) = self.closer(budget, stop)?;
+        let (arcs, nears) = self.closer(budget, stop)?;
         let mut lined: Vec<Near> = Vec::new();
-        let mut i = 0;
-        while let Some(n) = nears.get(i) {
-            let runs = self.runs(n);
+        let mut places: Vec<Near> = Vec::new();
+        for mut n in self.grazes(nears, budget, stop)? {
+            let runs = self.runs(&n, budget, stop)?;
             if runs.is_empty() {
-                i += 1;
+                places.push(n);
                 continue;
             }
-            let mut n = nears.remove(i);
             n.flats = runs;
             self.along(&n, met, budget, stop)?;
             lined.push(n);
         }
+        #[cfg(test)]
+        super::looks::entries(stop, &self.tight.seen);
+        let mut nears = places;
         self.ends(met, &mut nears, &lined, &arcs)?;
         for n in &nears {
             if let Some(event) = self.event(n)? {
@@ -786,15 +814,6 @@ impl Walk<'_> {
             }
         }
         Ok(())
-    }
-
-    /// The stretches of `n` that run along the line: longer than the reach, or the whole curve.
-    fn runs(&self, n: &Near) -> Vec<[f64; 2]> {
-        let over = self.rail.over;
-        let whole = |f: &[f64; 2]| f[0] <= over.min() && f[1] >= over.max();
-        let mut out = n.flats.clone();
-        out.retain(|f| whole(f) || !self.short(f[0], f[1]));
-        out
     }
 
     /// `n`, that runs along the line over its flats: what it shares with the piece into `met`.
@@ -865,7 +884,8 @@ impl Walk<'_> {
         let a = n.over[0].next_down().max(over.min());
         let b = n.over[1].next_up().min(over.max());
         let undecided = Halt::Undecided(self.point(n.low[0]));
-        if self.clear(a, b) {
+        // One made of a few zones is known to be beside the piece's inside.
+        if !n.one && self.clear(a, b) {
             return Ok(None);
         }
         let ([Beside::Side(before), Beside::Side(after)], false) =
@@ -886,8 +906,9 @@ impl Walk<'_> {
         // On one side before and after, the curve need not come to the seam, and may cross it twice,
         // so far apart: only a pcurve that is the curve tells them from a touch.
         // Nor need they be told apart where all of it is on the seam to the tolerance.
-        let one =
-            self.one_place(a, b) || before == after && self.touches(a, b) && self.inside(a, b);
+        let one = n.one
+            || self.one_place(a, b)
+            || before == after && self.touches(a, b) && self.inside(a, b);
         if before == after && !one && !self.exact() {
             return Err(undecided);
         }
@@ -934,22 +955,11 @@ impl Walk<'_> {
         if spread(self.rail.curve, a, b) > RUN * self.piece.reach {
             return false;
         }
-        let k = self.line.across;
         let mut left = vec![(a, b)];
         let mut cuts = 0;
         while let Some((a, b)) = left.pop() {
-            let p = self.over(a, b);
-            let off = (part_over(p, k) - Ivl::from(self.at)).mag() + self.line.loose;
-            if off.is_finite() && !self.any_turn(off) {
-                let c = Ivl::new((self.at - off).next_down(), (self.at + off).next_up());
-                let speed = self.piece.speed(k, c, part_over(p, 1 - k), self.sampled);
-                let far = Ivl::from(off.next_up()) * Ivl::from(speed.whole)
-                    + Ivl::from(self.step(k, c))
-                    + Ivl::from(self.gap_over(a, b))
-                    + Ivl::from(self.own);
-                if far.hi <= self.piece.reach {
-                    continue;
-                }
+            if self.farthest([a, b], self.over(a, b)) <= self.piece.reach {
+                continue;
             }
             let m = 0.5 * (a + b);
             cuts += 1;
@@ -973,7 +983,7 @@ impl Walk<'_> {
         self.gap <= 0.0
             && self.own <= flat
             && self.line.loose <= self.rounding()
-            && (self.chart || self.piece.steps(self.sampled) == [0.0; 2])
+            && (self.chart || self.piece.steps(self.speeds.sampled) == [0.0; 2])
     }
 
     /// Half the period of `c`.
@@ -1091,7 +1101,7 @@ impl Walk<'_> {
             // Where the wall closes to a point, the copies stand within its reach of each other.
             let pole = self.half().is_some_and(|half| {
                 let (c, w) = (Ivl::from(self.at), Ivl::from(self.w(end)));
-                let speed = self.piece.speed(self.line.across, c, w, self.sampled);
+                let speed = self.speeds.over(c, w);
                 speed.whole * half <= self.piece.reach
             });
             if pole {

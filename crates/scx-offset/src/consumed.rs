@@ -39,7 +39,6 @@ use std::collections::BTreeSet;
 use scx_brep::op::{Cx, Done, Report};
 use scx_brep::{Brep, EdgeShape, Face, FaceId};
 use scx_curve::Curve;
-use scx_local::LocalError;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::interval::Ivl;
@@ -365,7 +364,8 @@ pub(crate) fn shell_without_consumed(
         return Ok(None);
     }
     let kept = |e: OffsetError| match e {
-        OffsetError::Stopped | OffsetError::Exhausted => Err(e),
+        OffsetError::Stopped => Err(e),
+        e if e.out_of_work() => Err(OffsetError::of_spent(e.kind()).unwrap_or(e)),
         _ => Ok(None),
     };
     let mut source: Option<Brep> = None;
@@ -377,8 +377,7 @@ pub(crate) fn shell_without_consumed(
         };
         let cut = match scx_local::delete_picks_alone(on, &faces, cx) {
             Ok(d) => d,
-            Err(LocalError::Stopped) => return Err(OffsetError::Stopped),
-            Err(_) => return Ok(None),
+            Err(e) => return OffsetError::of_spent(e.kind()).map_or(Ok(None), Err),
         };
         before = before.then(cut.report.kind());
         source = Some(cut.body);
@@ -415,6 +414,56 @@ mod tests {
     use scx_num::frame::Frame;
     use scx_nurbs::{KnotVector, NurbsCurve};
     use scx_nurbs_surface::{Net, NurbsSurface};
+
+    /// A block with a flange on its foot, the flange's end a half-round, shelled open at the top by a wall that
+    /// consumes the flange. On every budget short of the least that builds it the answer is the spent budget, not
+    /// that there is no such shell: in the deletion, its first step, and in the offset of what is left.
+    #[test]
+    fn a_shell_short_of_budget_says_so() {
+        let doc = Document::default();
+        let mm = Length::from_mm;
+        let block = |x: f64, size: [f64; 3]| {
+            let at = Frame::new(Point3::new(x, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+            scx_make::block(&at, size.map(mm), &mut PlainCx::new().cx(&doc))
+                .unwrap()
+                .body
+        };
+        let union = |a: &Brep, b: &Brep| {
+            let op = scx_boolean::BooleanOp::Union;
+            scx_boolean::boolean(a, b, op, &mut PlainCx::new().cx(&doc))
+                .unwrap()
+                .body
+        };
+        let at = Frame::new(Point3::new(60.0, 0.0, 1.0), Vec3::Y, Vec3::X).unwrap();
+        let end = scx_make::cylinder(&at, mm(1.0), mm(30.0), &mut PlainCx::new().cx(&doc)).unwrap();
+        let flat = union(
+            &block(0.0, [40.0, 30.0, 10.0]),
+            &block(40.0, [20.0, 30.0, 2.0]),
+        );
+        let body = union(&flat, &end.body);
+        let opened: BTreeSet<FaceId> = body
+            .faces()
+            .filter(|&f| Side::of(f).is_some_and(|s| s.n.z > 0.5 && s.o.z > 5.0))
+            .map(Face::id)
+            .collect();
+        assert_eq!(opened.len(), 1);
+        let shelled = |cx: &mut Cx<'_>| {
+            shell_without_consumed(&body, &opened, Outer::own(&body, &opened), mm(-1.5), cx)
+        };
+        let mut short = 0;
+        loop {
+            match shelled(&mut PlainCx::with_budget(short).cx(&doc)) {
+                Ok(Some(_)) => break,
+                told => assert!(
+                    matches!(told, Err(OffsetError::Exhausted)),
+                    "{short}: {told:?}"
+                ),
+            }
+            short += 1;
+            assert!(short < 2_000);
+        }
+        assert!(short > 50, "{short}");
+    }
 
     /// The level sheet at height 1 over `x` from 0 to `8192 end` and `y` from -0.5 to 1.5, `x`
     /// going 8192 for each unit of `u`, or of `v` where `swapped`.

@@ -2,7 +2,9 @@
 //! All of this crate's integration tests as one test program: each file of `tests/` is a module
 //! here. `cargo xtask test-list` rewrites this list; `cargo xtask lint` fails on a file missing.
 
+mod at_the_resolution;
 mod boss_pin_tangent;
+mod carried;
 mod check_budget;
 mod check_feature;
 mod check_record;
@@ -13,14 +15,18 @@ mod curve_shape;
 mod edge_twins;
 mod faces_cross;
 mod faces_cross_balls;
+mod faces_cross_bead_tip;
 mod faces_cross_beside;
+mod faces_cross_corner_touch;
 mod faces_cross_curved_joint;
 mod faces_cross_far_end;
 mod faces_cross_flat_net;
 mod faces_cross_folded_net;
+mod faces_cross_graze;
 mod faces_cross_inscribed;
 mod faces_cross_net_cut;
 mod faces_cross_nurbs;
+mod faces_cross_parting;
 mod faces_cross_periods;
 mod faces_cross_rail;
 mod faces_cross_resting_corner;
@@ -40,6 +46,7 @@ mod knee_sharper;
 mod largest_gap;
 mod loft_tip;
 mod loops_cross;
+mod loops_since;
 mod nest;
 mod nest_loops;
 mod never_writes;
@@ -53,6 +60,7 @@ mod shells_near;
 mod shells_touch;
 mod since;
 mod slits;
+mod spline_wall_gaps;
 mod structure;
 mod surface_health;
 mod tp_kernel_placement;

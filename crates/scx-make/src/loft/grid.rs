@@ -14,7 +14,9 @@
 //! extension's exact pcurves and the check's intersections read them by.
 //!
 //! A sheet's flat walls are planes: a cell whose control points all lie within the zone of one
-//! plane, so the wall does too (its weights are positive, and it is in their hull). An edge
+//! plane, so the wall does too (its weights are positive, and it is in their hull). An edge's pcurve
+//! on a plane is within half the zone, though, so a wall with an edge farther off its plane stays
+//! its piece of the skin ([`Grid::keep_skin`], scx#3826). An edge
 //! between flat walls only, or at the rim of one, whose control points run one way along their
 //! chord is a line; any other edge is the skin's iso-line.
 //!
@@ -24,6 +26,15 @@
 //! wall that is not flat, closes on itself, has a side that is one point, or whose sides cross
 //! stays its piece of the skin, as the pin leaves such a wall its B-spline: the solid's
 //! walls are decided, never refused, here.
+//!
+//! A solid's wall between two sides on one line has no area and is no face (issue 1477, two
+//! rectangles hinged on a side). Where the sides cover one stretch of the line in the same
+//! direction, that stretch is one edge, which the caps share. The rest of each side is where the
+//! wall beside it runs along the line from one section's corner to the other's: that wall's own edge,
+//! which the cap shares with it ([`OnLine`]). Sides on one line that share no stretch of it, or
+//! that more than two sections have, are refused as [`LoftRefusal::Folded`]. So is a wall that
+//! leaves the line between them, as where a section between has a curve there: it comes back to
+//! the line the caps meet in.
 
 use std::sync::Arc;
 
@@ -32,15 +43,18 @@ use scx_brep::{
     Brep, EdgeId, EdgeUse, FaceId, FinishCause, LoopRecord, OrientationCause, UseGeom, VertexId,
 };
 use scx_curve::{Curve, Curve2, Line, Line2, ParamShift, length_shift, shifted_nurbs};
+use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Sense};
+use scx_num::interval::{Ivl, norm3_upper};
+use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, NurbsCurve};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
-use scx_surface::{Plane, Surface};
+use scx_surface::{Plane, Surface, pcurve_of};
 
 use super::error::{LoftDefect, LoftError, LoftRefusal};
 use super::wall_fold::{Asked, Fold, Side, sides_cross, twice_area};
@@ -80,7 +94,8 @@ pub(super) struct Grid<'a> {
 pub(super) enum Flat {
     /// Every wall its piece of the skin.
     Skin,
-    /// A sheet's: a wall flat within the zone (mm) is its plane, and an edge straight within
+    /// A sheet's: a wall flat within the zone (mm) is its plane, unless an edge of it would find no
+    /// pcurve there ([`Grid::keep_skin`]), and an edge straight within
     /// it a line; a side that is one point where none is declared is
     /// [`LoftRefusal::SectionsMeet`], a flat wall whose sides cross or that has no area
     /// [`LoftRefusal::Folded`].
@@ -91,7 +106,7 @@ pub(super) enum Flat {
     /// grid, collapses onto it ([`Cells::gone`]); a wall with no area that only touches a
     /// point the sections share is [`LoftRefusal::Folded`] (the sections run along each other
     /// there, and the wall is no face of a solid), as is a wall collapsed in some bands of its
-    /// column only.
+    /// column only. A wall whose sides all run along one line has no face either ([`OnLine`]).
     Solid(f64),
     /// A skin solid's walls with no caps ([`loft_uncapped`](super::loft_uncapped)): as
     /// [`Flat::Solid`], but a wall collapsed onto a curve the sections share leaves no edge
@@ -125,11 +140,13 @@ pub(super) struct Cells {
     /// Column after column, each from the first band to the last.
     pub(super) faces: Vec<FaceId>,
     /// The first row's edges and the last's (none at a tip, and none for the last when it is
-    /// the first), column after column. A collapsed column's edge is in both.
-    pub(super) rows: [Vec<EdgeId>; 2],
+    /// the first), column after column, each with the sense the row runs it in. A collapsed
+    /// column's edge is in both.
+    pub(super) rows: [Vec<(EdgeId, Sense)>; 2],
     /// The first row's vertex and the last's, where they are points.
     pub(super) tips: [Option<VertexId>; 2],
-    /// The columns collapsed onto the curve their sections share ([`Flat::Solid`], PF3059),
+    /// The columns collapsed onto the curve or the line ([`OnLine`]) their sections share
+    /// ([`Flat::Solid`], PF3059),
     /// each with the edge of its rows, which the caps share: they have no faces, and are left
     /// out of `faces`. None under [`Flat::Uncapped`], where nothing is left of them.
     pub(super) gone: Vec<(usize, EdgeId)>,
@@ -156,7 +173,7 @@ pub(super) fn cap_face(
     asm: &mut Assembly<'_>,
     cap: Cap,
     last: bool,
-    rings: &[&[EdgeId]],
+    rings: &[&[(EdgeId, Sense)]],
 ) -> Result<FaceId, MakeError> {
     let frame =
         Frame::new(cap.origin, cap.out, cap.x).ok_or(MakeError::Defect(Defect::PlaneFrame))?;
@@ -164,9 +181,11 @@ pub(super) fn cap_face(
         .iter()
         .map(|edges| {
             if last {
-                edges.iter().map(|&e| (e, Sense::Forward)).collect()
+                edges.to_vec()
             } else {
-                edges.iter().rev().map(|&e| (e, Sense::Reversed)).collect()
+                (edges.iter().rev())
+                    .map(|&(e, sense)| (e, sense.reversed()))
+                    .collect()
             }
         })
         .collect();
@@ -203,6 +222,8 @@ fn line(o: Point2, d: Vec2, interval: Extent1d) -> Result<UseGeom, MakeError> {
 struct Wall {
     skin: NurbsSurface<3>,
     plane: Option<Plane>,
+    /// The farthest control point from the plane [`Wall::flatten`] read the wall by, mm; 0 before.
+    off: f64,
     /// The sides that run straight, in the order `v0`, `u1`, `v1`, `u0`.
     straight: [bool; 4],
     /// A solid's wall whose rows are one curve (PF3059): every line of its net across the
@@ -210,6 +231,61 @@ struct Wall {
     /// (its weights are positive, and it is in their hull). It has no face; its rows are one
     /// edge, which the caps on either side share.
     collapsed: bool,
+    /// A solid's wall whose sides all run along one line. It has no face.
+    lined: Option<OnLine>,
+}
+
+/// How the two rows of a wall lie on the one line all its sides run along.
+enum Rows {
+    /// Both the same way and over a stretch of it together.
+    Together(OnLine),
+    /// They cover no stretch together, or run against each other.
+    Apart,
+    /// The wall leaves the line between them.
+    Bowed,
+}
+
+/// How the two rows of a wall lie on the one line all its sides run along, both the same way and
+/// over a stretch of it together.
+#[derive(Debug, Clone, Copy)]
+struct OnLine {
+    /// The first row starts before the last, or with it.
+    before: bool,
+    /// The first row ends after the last.
+    past: bool,
+}
+
+/// The curve of the edge on a side of a wall, given as its column, its band and the side in
+/// [`Wall::sides`]' order, as the walls stand; `None` for a side that is a point. It pays before it
+/// makes the curve: one unit for a line, one a control point for any other, for reading it on a
+/// plane too.
+type SideCurve<'a> = dyn FnMut(
+        &[Wall],
+        (usize, usize, usize),
+        &mut Pay<'_>,
+    ) -> Result<Option<(Curve, Extent1d)>, MakeError>
+    + 'a;
+
+/// Charges units for work that is begun after it.
+type Pay<'a> = dyn FnMut(usize) -> Result<(), MakeError> + 'a;
+
+/// The skin's `row` over `on` as an edge's curve, and the shift it is written by where that is over
+/// its `own` length: where `on` is too short for it (the heal's rule, decided here: test 14 reads the
+/// radius against the parameter's length, PF3602); its pcurves follow. The shift reads and copies the
+/// whole row, so the row is paid for first, whether or not there is one.
+fn row_over(
+    row: &Arc<NurbsCurve<3>>,
+    on: Extent1d,
+    own: bool,
+    pay: &mut Pay<'_>,
+) -> Result<((Curve, Extent1d), Option<ParamShift>), MakeError> {
+    pay(row.points().len())?;
+    let moved = (own.then(|| length_shift(row, on)).flatten())
+        .and_then(|s| Some((s, shifted_nurbs(row, s)?, s.extent(on)?)));
+    Ok(match moved {
+        Some((s, c, over)) => ((Curve::Nurbs(Arc::new(c)), over), Some(s)),
+        None => ((Curve::Nurbs(Arc::clone(row)), on), None),
+    })
 }
 
 impl Grid<'_> {
@@ -239,11 +315,10 @@ impl Grid<'_> {
         let walls = self.walls(&mut asked);
         let owed = asked.owed;
         cx.scratch.note_charged(budget.used());
-        let walls = walls?;
+        let mut walls = walls?;
         for owed in owed {
             cx.scratch.owe(owed, None);
         }
-        let wall = |j: usize, i: usize| walls.get(j * bands + i).ok_or(bad());
         let failed = |e| MakeError::from(LoftError::from(e));
         let mut at = |p: Option<Point3>| p.map(|p| asm.vertex(p)).transpose();
         let [low, high] = self.points.rows;
@@ -320,24 +395,118 @@ impl Grid<'_> {
             let column = corners.get(j % lines).ok_or(bad())?;
             column.get(i % levels).copied().ok_or(bad())
         };
-        // The edge is straight, and no wall it bounds is on the skin.
-        let is_line = |beside: [Option<(usize, usize, usize)>; 2]| {
-            beside.into_iter().flatten().all(|(j, i, side)| {
-                walls.get(j * bands + i).is_some_and(|w| {
-                    (w.plane.is_some() || w.collapsed)
-                        && w.straight.get(side).copied().unwrap_or(false)
-                })
+        let columns = (self.us.iter().enumerate().take(lines))
+            .map(|(j, &u)| match column_point(j) {
+                Some(_) => Ok(None),
+                None => self.skin.iso(ParamAxis::U, u).map(|c| Some(Arc::new(c))),
             })
-        };
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?;
+        // The curve of the row edge at level `i` of column `j`, as the walls stand, and the shift
+        // it is written by.
+        let row_curve =
+            |asm: &Assembly<'_>, walls: &[Wall], j: usize, i: usize, pay: &mut Pay<'_>| {
+                let (Some(Some(row)), Some(&[u, next])) = (rows.get(i), self.us.get(j..j + 2))
+                else {
+                    return Err(bad());
+                };
+                let on = span(u, next)?;
+                let below = match i.checked_sub(1) {
+                    None if self.across => Some(((j + n - shift % n) % n, bands - 1)),
+                    below => below.map(|i| (j, i)),
+                };
+                let below = below.map(|(j, i)| (j, i, 2));
+                let above = (i < bands).then_some((j, i, 0));
+                if Self::is_line(walls, bands, [below, above]) {
+                    pay(1)?;
+                    let ends = [corner(j, i)?, corner(j + 1, i)?];
+                    return Ok((straight_between(asm, ends)?, None));
+                }
+                let own = self.own_length.get(j).copied().unwrap_or(false);
+                row_over(row, on, own, pay)
+            };
+        // The curve of the edge across band `i` at column line `j`, as the walls stand.
+        let column_curve =
+            |asm: &Assembly<'_>, walls: &[Wall], j: usize, i: usize, pay: &mut Pay<'_>| {
+                let (Some(Some(column)), Some(&[a, b])) = (columns.get(j), self.vs.get(i..i + 2))
+                else {
+                    return Err(bad());
+                };
+                let before = match j.checked_sub(1) {
+                    None if self.round => Some(n - 1),
+                    before => before,
+                };
+                let beside = [before.map(|j| (j, i, 1)), (j < n).then_some((j, i, 3))];
+                if Self::is_line(walls, bands, beside) {
+                    pay(1)?;
+                    return straight_between(asm, [corner(j, i)?, corner(j, i + 1)?]);
+                }
+                pay(column.points().len())?;
+                Ok((Curve::Nurbs(Arc::clone(column)), span(a, b)?))
+            };
+        if self.flat != Flat::Skin {
+            // The curve of side `k` of the wall at `(j, i)`; none for a side that is a point.
+            let asm = &*asm;
+            let mut curve =
+                |walls: &[Wall], (j, i, k): (usize, usize, usize), pay: &mut Pay<'_>| {
+                    let row = |i: usize, pay: &mut Pay<'_>| {
+                        let (j, i) = on(j, i);
+                        let there = rows.get(i).is_some_and(Option::is_some);
+                        (there.then(|| row_curve(asm, walls, j % n, i, pay))).transpose()
+                    };
+                    let column = |j: usize, pay: &mut Pay<'_>| {
+                        let j = j % lines;
+                        let there = columns.get(j).is_some_and(Option::is_some);
+                        (there.then(|| column_curve(asm, walls, j, i, pay))).transpose()
+                    };
+                    match k {
+                        0 => Ok(row(i, pay)?.map(|(c, _)| c)),
+                        1 => column(j + 1, pay),
+                        2 => Ok(row(i + 1, pay)?.map(|(c, _)| c)),
+                        _ => column(j, pay),
+                    }
+                };
+            let before = budget.used();
+            let kept = self.keep_skin(
+                &mut walls,
+                asm.resolution(),
+                &mut curve,
+                &mut budget,
+                cx.stop,
+            );
+            cx.scratch.note_charged(budget.used() - before);
+            kept?;
+        }
+        let walls = walls;
+        // Writing the edges and the faces is not charged.
+        let free: &mut Pay<'_> = &mut |_| Ok(());
+        let wall = |j: usize, i: usize| walls.get(j * bands + i).ok_or(bad());
         // The row edges written on a parameter of their own ([`length_shift`]).
         let mut shifts: Vec<(EdgeId, ParamShift)> = Vec::new();
         let mut along: Vec<Vec<Option<EdgeId>>> = vec![Vec::with_capacity(n); levels];
         let mut across: Vec<Vec<Option<EdgeId>>> = Vec::with_capacity(lines);
         let mut gone = Vec::new();
         let mut omitted = Vec::new();
-        for (j, &u) in self.us.iter().enumerate().take(lines) {
-            if let Some(&next) = self.us.get(j + 1) {
-                let on = span(u, next)?;
+        for j in 0..lines {
+            if j < n {
+                // Two rows on one line are one edge where both run (the caps' other edges there are
+                // the walls' beside it).
+                if let Some(lined) = walls.get(j * bands).and_then(|w| w.lined) {
+                    omitted.push(j);
+                    let shared = if matches!(self.flat, Flat::Uncapped(_)) {
+                        None
+                    } else {
+                        let from = corner(j, usize::from(lined.before))?;
+                        let to = corner(j + 1, usize::from(lined.past))?;
+                        let (curve, over) = straight_between(asm, [from, to])?;
+                        let e = asm.edge(curve, over, [from, to])?;
+                        gone.push((j, e));
+                        Some(e)
+                    };
+                    for made in &mut along {
+                        made.push(shared);
+                    }
+                }
                 // A collapsed column's rows are its first row's edge.
                 let collapsed = walls.get(j * bands).is_some_and(|w| w.collapsed);
                 let bare = collapsed && matches!(self.flat, Flat::Uncapped(_));
@@ -345,42 +514,19 @@ impl Grid<'_> {
                     omitted.push(j);
                 }
                 let mut first: Option<EdgeId> = None;
-                for (i, (row, made)) in rows.iter().zip(&mut along).enumerate() {
-                    let Some(row) = row.as_ref().filter(|_| !bare) else {
+                let lined = walls.get(j * bands).is_some_and(|w| w.lined.is_some());
+                let written = if lined { 0 } else { levels };
+                for (i, (row, made)) in rows.iter().zip(&mut along).enumerate().take(written) {
+                    if row.is_none() || bare {
                         made.push(None);
                         continue;
-                    };
+                    }
                     if let (true, Some(e)) = (collapsed, first) {
                         made.push(Some(e));
                         continue;
                     }
                     let ends = [corner(j, i)?, corner(j + 1, i)?];
-                    let below = match i.checked_sub(1) {
-                        None if self.across => Some(((j + n - shift % n) % n, bands - 1)),
-                        below => below.map(|i| (j, i)),
-                    };
-                    let below = below.map(|(j, i)| (j, i, 2));
-                    let above = (i < bands).then_some((j, i, 0));
-                    let mut shift = None;
-                    let curve = if is_line([below, above]) {
-                        straight_between(asm, ends)?
-                    } else {
-                        // Over its length where `on` is too short for it (the heal's rule,
-                        // decided here: test 14 reads the radius against the parameter's
-                        // length, PF3602); its pcurves follow.
-                        let own = self.own_length.get(j).copied().unwrap_or(false);
-                        match own
-                            .then(|| length_shift(row, on))
-                            .flatten()
-                            .and_then(|s| Some((s, shifted_nurbs(row, s)?, s.extent(on)?)))
-                        {
-                            Some((s, c, over)) => {
-                                shift = Some(s);
-                                (Curve::Nurbs(Arc::new(c)), over)
-                            }
-                            None => (Curve::Nurbs(Arc::clone(row)), on),
-                        }
-                    };
+                    let (curve, shift) = row_curve(asm, &walls, j, i, free)?;
                     let e = asm.edge(curve.0, curve.1, ends)?;
                     if let Some(s) = shift {
                         shifts.push((e, s));
@@ -396,20 +542,10 @@ impl Grid<'_> {
                 across.push(vec![None; bands]);
                 continue;
             }
-            let column = Arc::new(self.skin.iso(ParamAxis::U, u).map_err(failed)?);
             let mut made = Vec::with_capacity(bands);
-            for (i, w) in self.vs.windows(2).enumerate() {
-                let &[a, b] = w else { return Err(bad()) };
+            for i in 0..bands {
                 let ends = [corner(j, i)?, corner(j, i + 1)?];
-                let before = match j.checked_sub(1) {
-                    None if self.round => Some(n - 1),
-                    before => before,
-                };
-                let curve = if is_line([before.map(|j| (j, i, 1)), (j < n).then_some((j, i, 3))]) {
-                    straight_between(asm, ends)?
-                } else {
-                    (Curve::Nurbs(Arc::clone(&column)), span(a, b)?)
-                };
+                let curve = column_curve(asm, &walls, j, i, free)?;
                 made.push(Some(asm.edge(curve.0, curve.1, ends)?));
             }
             across.push(made);
@@ -422,7 +558,7 @@ impl Grid<'_> {
                     return Err(bad());
                 };
                 let wall = wall(j, i)?;
-                if wall.collapsed {
+                if wall.collapsed || wall.lined.is_some() {
                     continue;
                 }
                 let row = |i: usize| {
@@ -444,7 +580,7 @@ impl Grid<'_> {
                 };
                 // The four sides round the cell: the edge, its sense and its pcurve as the
                 // skin has it, or, for a side that is a point, its vertex and the face's own
-                // collapsed edge over its length.
+                // collapsed edge over it.
                 let sides = [
                     (row(i)?, Sense::Forward, Point2::new(0.0, v0), x, (u0, u1)),
                     (
@@ -497,10 +633,11 @@ impl Grid<'_> {
                             };
                             EdgeUse::new(e, sense, geom)
                         }
+                        // A collapsed edge is over [0, 1], however wide its side of the cell is.
                         (None, Some(v)) => EdgeUse::new(
                             asm.collapsed(v)?,
                             Sense::Forward,
-                            line(start, way, span(0.0, b - a)?)?,
+                            line(start, way * (b - a), span(0.0, 1.0)?)?,
                         ),
                         (None, None) => return Err(bad()),
                     });
@@ -511,18 +648,41 @@ impl Grid<'_> {
                 )?);
             }
         }
-        let mut row = |i: usize| -> Vec<EdgeId> {
-            along
-                .get_mut(i)
-                .map(core::mem::take)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect()
+        let row = |i: usize| -> Vec<(EdgeId, Sense)> {
+            let mut out = Vec::with_capacity(n);
+            for (j, &e) in along.get(i).into_iter().flatten().enumerate() {
+                let rail = |j: usize| across.get(j % lines).and_then(|made| *made.first()?);
+                let mut push = |e: Option<EdgeId>, sense| out.extend(e.map(|e| (e, sense)));
+                let Some(lined) = walls.get(j * bands).and_then(|w| w.lined) else {
+                    push(e, Sense::Forward);
+                    continue;
+                };
+                // the walls' edges beside run from the first row to the last
+                let first = i == 0;
+                if lined.before == first {
+                    let along = if first {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    };
+                    push(rail(j), along);
+                }
+                push(e, Sense::Forward);
+                if lined.past == first {
+                    let along = if first {
+                        Sense::Reversed
+                    } else {
+                        Sense::Forward
+                    };
+                    push(rail(j + 1), along);
+                }
+            }
+            out
         };
+        let rows = [row(0), row(bands)];
         Ok(Cells {
             faces,
-            rows: [row(0), row(bands)],
+            rows,
             tips: row_points,
             gone,
             omitted,
@@ -553,12 +713,7 @@ impl Grid<'_> {
                     .skin
                     .restrict(&cell)
                     .map_err(|e| MakeError::from(LoftError::from(e)))?;
-                let mut wall = Wall {
-                    skin,
-                    plane: None,
-                    straight: [false; 4],
-                    collapsed: false,
-                };
+                let mut wall = Wall::on(skin);
                 // Whether a wall collapsed on a shared curve is left out, and whether a folded
                 // one keeps the skin.
                 let (zone, solid, keeps_folds) = match self.flat {
@@ -573,6 +728,17 @@ impl Grid<'_> {
                     if solid && wall.is_collapsed(zone) {
                         wall.collapsed = true;
                         wall.straight = sides.each_ref().map(|s| straight(s, zone));
+                        out.push(wall);
+                        continue;
+                    }
+                    if solid && let Some(rows) = wall.on_line(&sides, zone) {
+                        // One band round the loop, for the edges beside it to be the caps'.
+                        let one = self.vs.len() == 2 && self.round && !self.across;
+                        let (true, Rows::Together(lined)) = (one, rows) else {
+                            return Err(refused(LoftRefusal::Folded { at: [u0, v0] }));
+                        };
+                        wall.lined = Some(lined);
+                        wall.straight = [true; 4];
                         out.push(wall);
                         continue;
                     }
@@ -618,6 +784,98 @@ impl Grid<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Takes the plane from every wall with an edge the writer of the curves on a plane does not take
+    /// there. A wall is flat within the zone, and that writer takes a curve within half of it
+    /// (`Resolution::approx`), so it is asked itself, by the edge `curve` gives for a side of a wall as
+    /// the walls stand. An edge is the skin's curve where either wall beside it is on the skin
+    /// ([`Grid::is_line`]), so a wall that loses its plane may bend its neighbours' edges, and they are
+    /// read again; each wall loses its plane once. The order makes no difference: a line is refused by
+    /// where its ends are, which are the curve's too.
+    fn keep_skin(
+        &self,
+        walls: &mut [Wall],
+        res: Resolution,
+        curve: &mut SideCurve<'_>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<(), MakeError> {
+        let bands = self.vs.len().saturating_sub(1).max(1);
+        // Nearer than this the hull of its net settles a wall, whatever its edges are.
+        let settled = 0.25 * res.zone().mm();
+        // The walls from the last to the first, those to be read again before them.
+        let (mut first, mut again) = ((0..walls.len()).rev(), Vec::new());
+        while let Some(at) = again.pop().or_else(|| first.next()) {
+            stop.check().map_err(LoftError::Stopped)?;
+            budget.charge(1).map_err(LoftError::Exhausted)?;
+            let (j, i) = (at / bands, at % bands);
+            let wall = walls.get(at).filter(|w| w.off > settled);
+            let Some(plane) = wall.and_then(|w| w.plane) else {
+                continue;
+            };
+            let surface = Surface::Plane(plane);
+            let mut taken = true;
+            for side in 0..4 {
+                stop.check().map_err(LoftError::Stopped)?;
+                let pay = &mut |units: usize| {
+                    let paid = budget.charge(units as u64);
+                    paid.map_err(|e| LoftError::Exhausted(e).into())
+                };
+                if let Some((c, over)) = curve(walls, (j, i, side), pay)? {
+                    stop.check().map_err(LoftError::Stopped)?;
+                    taken = pcurve_of(&c, &surface, over, res).is_ok();
+                }
+                if !taken {
+                    break;
+                }
+            }
+            if !taken && let Some(wall) = walls.get_mut(at) {
+                wall.plane = None;
+                let beside = self.beside(j, i);
+                again.extend(beside.iter().flatten().map(|&(j, i, _)| j * bands + i));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the edge the walls `beside` share, each a column, a band and a side of it, is written as
+    /// a line: it is straight, and none of them is on the skin.
+    fn is_line(walls: &[Wall], bands: usize, beside: [Option<(usize, usize, usize)>; 2]) -> bool {
+        beside.into_iter().flatten().all(|(j, i, side)| {
+            walls.get(j * bands + i).is_some_and(|w| {
+                (w.plane.is_some() || w.collapsed || w.lined.is_some())
+                    && w.straight.get(side).copied().unwrap_or(false)
+            })
+        })
+    }
+
+    /// What is across each side of the wall at column `j` and band `i`, in [`Wall::sides`]' order: its
+    /// column, its band and its side there. `None` at an open end.
+    fn beside(&self, j: usize, i: usize) -> [Option<(usize, usize, usize)>; 4] {
+        let n = self.us.len().saturating_sub(1).max(1);
+        let bands = self.vs.len().saturating_sub(1).max(1);
+        // The last row of a skin closed across is the first, `shift` columns on.
+        let shift = if self.across { self.shift % n } else { 0 };
+        let below = match i.checked_sub(1) {
+            None => (self.across).then(|| ((j + n - shift) % n, bands - 1, 2)),
+            Some(i) => Some((j, i, 2)),
+        };
+        let above = if i + 1 < bands {
+            Some((j, i + 1, 0))
+        } else {
+            self.across.then(|| ((j + shift) % n, 0, 0))
+        };
+        let after = if j + 1 < n {
+            Some((j + 1, i, 3))
+        } else {
+            self.round.then_some((0, i, 3))
+        };
+        let before = match j.checked_sub(1) {
+            None => self.round.then_some((n - 1, i, 1)),
+            Some(j) => Some((j, i, 1)),
+        };
+        [below, after, above, before]
     }
 }
 
@@ -729,7 +987,39 @@ enum Folded {
     Crossed,
 }
 
+/// Whether the wall of `skin` between `lo` and `hi` along the sections is one a solid's grid leaves
+/// out with nothing on it for a column to end at: its sides run along one line, or, where there are
+/// no caps to share its edge (`uncapped`), its rows are one curve.
+pub(super) fn left_out(
+    skin: &NurbsSurface<3>,
+    (lo, hi): (f64, f64),
+    uncapped: bool,
+    zone: f64,
+) -> Result<bool, LoftError> {
+    let dom = skin.domain();
+    let Some(cell) = Extent2d::from_bounds(lo, dom.y_min(), hi, dom.y_max()) else {
+        return Ok(false);
+    };
+    let wall = Wall::on(skin.restrict(&cell)?);
+    if wall.is_collapsed(zone) {
+        return Ok(uncapped);
+    }
+    Ok(wall.on_line(&wall.sides(), zone).is_some())
+}
+
 impl Wall {
+    /// The wall on `skin`, with nothing read of it yet.
+    const fn on(skin: NurbsSurface<3>) -> Self {
+        Self {
+            skin,
+            plane: None,
+            off: 0.0,
+            straight: [false; 4],
+            collapsed: false,
+            lined: None,
+        }
+    }
+
     /// Whether every line of the net across the sections is one point within `zone`
     /// ([`Wall::collapsed`]).
     fn is_collapsed(&self, zone: f64) -> bool {
@@ -739,6 +1029,43 @@ impl Wall {
                 let at: Vec<Point3> = r.iter().map(|&p| Point3::from_array(p)).collect();
                 one_point(&at, zone)
             })
+        })
+    }
+
+    /// How the rows of the wall lie on the line of the first, where each of its `sides`
+    /// ([`Wall::sides`]) runs along it within `zone`; `None` where one does not. They are together
+    /// where they share more than `zone` of it.
+    fn on_line(&self, sides: &[Vec<Point3>; 4], zone: f64) -> Option<Rows> {
+        let [first, _, last, _] = sides;
+        // the last row's side runs round the wall, against the row
+        let ([a0, .., a1], [b1, .., b0]) = (first.as_slice(), last.as_slice()) else {
+            return None;
+        };
+        let way: Vec3 = (*a1 - *a0).normalized()?.into();
+        let at = |p: Point3| (p - *a0).dot(way);
+        // Only a wall shown to be thinner than the resolution is left out; one as wide has a face.
+        let near = |p: &Point3| off_line(*p, *a0, *a1) < zone;
+        if !sides
+            .iter()
+            .all(|s| straight(s, zone) && s.iter().all(near))
+        {
+            return None;
+        }
+        // The sides' points are not all: a section between the first and the last may leave the line.
+        // The wall is in the hull of its net, its weights being above 0, so no point of it is farther
+        // off than the farthest of these. (One within `zone` whose net is not is refused too.)
+        let net = self.skin.points().rows().flatten();
+        if !net.copied().map(Point3::from_array).all(|p| near(&p)) {
+            return Some(Rows::Bowed);
+        }
+        let [a1, b0, b1] = [at(*a1), at(*b0), at(*b1)];
+        Some(if a1.min(b1) - b0.max(0.0) > zone {
+            Rows::Together(OnLine {
+                before: b0 >= 0.0,
+                past: a1 > b1,
+            })
+        } else {
+            Rows::Apart
         })
     }
 
@@ -820,7 +1147,8 @@ impl Wall {
         let Some(mut normal) = across.normalized().map(Vec3::from) else {
             return Ok(Some(Folded::NoArea));
         };
-        if all().any(|p| (p - middle).dot(normal).abs() > zone) {
+        self.off = all().fold(0.0, |off, p| (p - middle).dot(normal).abs().max(off));
+        if self.off > zone {
             return Ok(None);
         }
         self.straight = [0, 1, 2, 3].map(|k| sides.get(k).is_some_and(|s| straight(s, zone)));
@@ -892,6 +1220,36 @@ pub(super) fn mean(points: &[Point3]) -> Point3 {
     Point3::ORIGIN + sum / points.len().max(1) as f64
 }
 
+/// At most how far `b` is from `a`, rounding included.
+fn at_most_apart(a: Point3, b: Point3) -> f64 {
+    let d = [[b.x, a.x], [b.y, a.y], [b.z, a.z]].map(|[b, a]| Ivl::from(b).sub_ulp(Ivl::from(a)));
+    norm3_upper(d.map(Ivl::mag))
+}
+
+/// At most how far `p` is from the line through `a` and `b`, rounding included: the length of
+/// `(p - a) x (b - a)` over that of `b - a`, enclosed. Infinite where the two are one point.
+fn off_line(p: Point3, a: Point3, b: Point3) -> f64 {
+    let less = |p: Point3| {
+        [[p.x, a.x], [p.y, a.y], [p.z, a.z]].map(|[p, a]| Ivl::from(p).sub_ulp(Ivl::from(a)))
+    };
+    let ([x, y, z], [i, j, k]) = (less(p), less(b));
+    let minor = |a: Ivl, b: Ivl, c: Ivl, d: Ivl| a.mul_ulp(b).sub_ulp(c.mul_ulp(d));
+    let across = [minor(y, k, z, j), minor(z, i, x, k), minor(x, j, y, i)];
+    let [i, j, k] = [i, j, k].map(Ivl::square);
+    let long = i.add_ulp(j).add_ulp(k).sqrt_ulp();
+    let off = Ivl::from(norm3_upper(across.map(Ivl::mag))).div_ulp(long);
+    // `div_ulp` gives the whole line where the length may be 0.
+    off.hi
+}
+
+/// Whether the points are shown to lie nearer the first than `zone`. What measures exactly the
+/// resolution is no point: only this lets a curve be left out.
+pub(super) fn thin_point(points: &[Point3], zone: f64) -> bool {
+    points
+        .first()
+        .is_some_and(|&a| points.iter().all(|&p| at_most_apart(a, p) < zone))
+}
+
 /// Whether the points are one within `zone` of the first.
 pub(super) fn one_point(points: &[Point3], zone: f64) -> bool {
     points
@@ -940,4 +1298,177 @@ fn point(c: &NurbsCurve<3>, u: f64, side: Approach) -> Result<Point3, MakeError>
     c.point(u, side)
         .map(Point3::from_array)
         .map_err(|e| MakeError::from(LoftError::from(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::{Asked, Flat, Grid, Pay, Points, Wall, off_line, row_over, thin_point};
+    use crate::MakeError;
+    use crate::loft::LoftError;
+    use scx_curve::{Curve, Line};
+    use scx_num::budget::{Budget, Stop};
+    use scx_num::extent1d::Extent1d;
+    use scx_num::units::Resolution;
+    use scx_num::vector3d::Point3;
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    use std::sync::Arc;
+
+    const ZONE: f64 = 1e-5;
+
+    /// Two lines along x = y, 1.0001e-5 apart, the first from 1.4e8 away to the origin: read from its
+    /// far end the distance rounds to 9.9995e-6.
+    #[test]
+    fn a_distance_from_a_line_is_never_said_too_small() {
+        let far = Point3::new(-1e8, -1e8, 0.0);
+        let d = 1.0001e-5 * core::f64::consts::SQRT_2;
+        for p in [Point3::new(-10.0, d - 10.0, 0.0), Point3::new(0.0, d, 0.0)] {
+            for [a, b] in [[far, Point3::ORIGIN], [Point3::ORIGIN, far]] {
+                let off = off_line(p, a, b);
+                assert!(off >= ZONE, "{p:?} from {a:?}: {off}");
+            }
+        }
+        // Near enough for the digits, it is as good as the distance.
+        for (d, thin) in [(0.99999e-5, true), (1e-5, false), (1.00001e-5, false)] {
+            let off = off_line(
+                Point3::new(7.0, 0.0, d),
+                Point3::ORIGIN,
+                Point3::new(100.0, 0.0, 0.0),
+            );
+            assert_eq!(off < ZONE, thin, "{d}: {off}");
+            assert!((off - d).abs() < 1e-15, "{d}: {off}");
+        }
+        let p = Point3::new(1.0, 2.0, 3.0);
+        assert!(off_line(p, p, p) >= ZONE);
+    }
+
+    #[test]
+    fn what_measures_the_resolution_is_no_point() {
+        let at = |h: f64| [Point3::new(10.0, 0.0, 5.0), Point3::new(10.0, h, 5.0)];
+        assert!(thin_point(&at(0.99999e-5), ZONE));
+        assert!(!thin_point(&at(1e-5), ZONE));
+        assert!(!thin_point(&at(1.00001e-5), ZONE));
+        assert!(!thin_point(&at(f64::NAN), ZONE));
+    }
+
+    /// Four squares of 10 in a row, flat but for a corner of the first lifted by 1.6e-5 and one of the
+    /// last by 3e-5: a wall with one corner lifted by `h` has its corners `h / 4` off its plane. The last
+    /// loses its plane at the first edge read, which has the wall beside it looked at again, the first
+    /// keeps it after four, and the two between have none read. A look at a wall is one unit, and so is
+    /// an edge, each a line: five of each.
+    #[test]
+    fn every_edge_read_is_paid_for_and_can_be_stopped() {
+        let lifted = [1.6e-5, 0.0, 0.0, 0.0, 3e-5];
+        let row = lifted
+            .iter()
+            .zip(0..)
+            .map(|(&z, i)| (10.0 * f64::from(i), z));
+        let net = row
+            .flat_map(|(x, z)| [[x, 0.0, z], [x, 10.0, 0.0]])
+            .collect();
+        let us = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let skin = NurbsSurface::new(
+            KnotVector::new(1, vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]).unwrap(),
+            KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            Net::new(5, 2, net).unwrap(),
+            None,
+        )
+        .unwrap();
+        let grid = Grid {
+            skin: &skin,
+            us: &us,
+            vs: &[0.0, 1.0],
+            round: false,
+            across: false,
+            shift: 0,
+            points: Points {
+                rows: [None; 2],
+                columns: [None; 2],
+                inner: Vec::new(),
+            },
+            flat: Flat::Sheet(ZONE),
+            own_length: &[],
+        };
+        // The planes left and the edges read, with `limit` units and the stop set at read `end`.
+        let kept = |limit: u64, end: usize| {
+            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+            let mut asked = Asked {
+                budget: &mut budget,
+                stop: &stop,
+                owed: Vec::new(),
+            };
+            let mut walls = grid.walls(&mut asked).unwrap();
+            assert!(walls.iter().all(|w| w.plane.is_some()));
+            if end == 0 {
+                stop.set();
+            }
+            let mut reads = 0;
+            let mut curve =
+                |walls: &[Wall], (j, _, k): (usize, usize, usize), pay: &mut Pay<'_>| {
+                    pay(1)?;
+                    reads += 1;
+                    if reads == end {
+                        stop.set();
+                    }
+                    let sides = walls.get(j).unwrap().sides();
+                    let side = sides.get(k).unwrap();
+                    let (a, b) = (*side.first().unwrap(), *side.last().unwrap());
+                    let over = Extent1d::new(0.0, 1.0).unwrap();
+                    Ok(Some((Curve::Line(Line::new(a, b - a).unwrap()), over)))
+                };
+            let mut budget = Budget::new(limit);
+            let got = grid.keep_skin(
+                &mut walls,
+                Resolution::DEFAULT,
+                &mut curve,
+                &mut budget,
+                &stop,
+            );
+            let planes: Vec<bool> = walls.iter().map(|w| w.plane.is_some()).collect();
+            (got.map(|()| planes), reads, budget.used())
+        };
+        let never = usize::MAX;
+        assert_eq!(kept(10, never), (Ok(vec![true, true, true, false]), 5, 10));
+        for limit in 0..10 {
+            let (got, reads, _) = kept(limit, never);
+            // the wall alone: no curve is begun
+            assert!(limit > 1 || reads == 0, "{limit}: {reads}");
+            let out = matches!(got, Err(MakeError::Loft(LoftError::Exhausted(_))));
+            assert!(out, "{limit}: {got:?}");
+        }
+        // the last too: heard before the curve is taken onto the plane
+        for end in 0..=5 {
+            let (got, reads, _) = kept(u64::MAX, end);
+            let stopped = matches!(got, Err(MakeError::Loft(LoftError::Stopped(_))));
+            assert!(stopped && reads == end, "{end}: {got:?} after {reads}");
+        }
+    }
+
+    /// A row of three points, 100 long, on one unit of `u` and on 100: only the first is moved to its
+    /// own length. Each is paid for by its points, once, and a grant that does not hold them ends it.
+    #[test]
+    fn a_row_is_paid_for_before_it_is_moved() {
+        for (end, moves) in [(1.0, true), (100.0, false)] {
+            let knots = KnotVector::new(1, vec![0.0, 0.0, 0.5 * end, end, end]).unwrap();
+            let points = vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+            let row = Arc::new(NurbsCurve::new(knots, points, None).unwrap());
+            let on = Extent1d::new(0.0, end).unwrap();
+            let asked = |own: bool, limit: u64| {
+                let (mut budget, mut bills) = (Budget::new(limit), Vec::new());
+                let mut pay = |units: usize| {
+                    bills.push(units);
+                    let paid = budget.charge(units as u64);
+                    paid.map_err(|e| LoftError::Exhausted(e).into())
+                };
+                let got = row_over(&row, on, own, &mut pay);
+                (got.map(|(_, shift)| shift.is_some()), bills)
+            };
+            assert_eq!(asked(true, 3), (Ok(moves), vec![3]), "{end}");
+            assert_eq!(asked(false, 3), (Ok(false), vec![3]), "{end}");
+            let (short, bills) = asked(true, 2);
+            let out = matches!(short, Err(MakeError::Loft(LoftError::Exhausted(_))));
+            assert!(out && bills == [3], "{end}: {short:?}");
+        }
+    }
 }

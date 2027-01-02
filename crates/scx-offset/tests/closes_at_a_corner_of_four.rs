@@ -7,7 +7,7 @@
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, Done, NoTrace, Proofs, Scratch, Settings, WarningKind};
 use scx_brep::{Brep, Document, FaceId};
-use scx_check::{Class, Scope, Undecided};
+use scx_check::{Class, Scope};
 use scx_local::Motion;
 use scx_make::Span;
 use scx_mass::{RelAccuracy, volume};
@@ -17,7 +17,7 @@ use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_offset::{Join, Offset, OffsetError, direct, offset_faces};
+use scx_offset::{Join, Offset, OffsetError, PastEnd, direct, offset_faces, offset_faces_with};
 use scx_planar::{Region, Segment};
 
 fn mm(x: f64) -> Length {
@@ -364,6 +364,9 @@ fn a_film_that_a_move_leaves_is_filled_on_record() {
 /// corner back past the valley's end, and the column's side too. The raw offset is then turned
 /// round over the valley, 0.44 of stock that lies in the column given: no body with a face that
 /// looks the other way than the one it came of. The volume is of the four planes, by the same rule.
+///
+/// So it was before a move stopped at the end of the face beside it, and a saved feature keeps it. The third plane meets `b`
+/// alone, which ends at the valley: a new move stops on the plane of `b`, and just that stock, over it and under `a`, stays.
 #[test]
 fn a_corner_that_runs_past_the_next_leaves_nothing_turned_round() {
     // Each plane `z = gx x + gy y + up`.
@@ -413,17 +416,19 @@ fn a_corner_that_runs_past_the_next_leaves_nothing_turned_round() {
     let body = made.unwrap().body;
     let third = on_plane(&body, Vec3::new(-c[0], -c[1], 1.0));
     let ask = [(third, mm(-0.4))];
-    let made = with_cx(Proofs::Prove, |cx| {
-        offset_faces(&body, &ask, Join::Extend, cx)
-    });
-    match made {
-        Err(e) => assert!(e.to_string().contains("topology"), "{e}"),
-        Ok(made) => {
-            let (mut s, mut n) = (Scratch::new(), Budget::unlimited());
-            let rel = RelAccuracy::new(1e-12).unwrap();
-            let v = volume(&made.body, rel, &mut s, &mut n, &Stop::new()).unwrap();
-            assert!((v.value - 14_188.836_972_130).abs() < 1e-6, "{}", v.value);
-        }
+    let to = [c[0], c[1], -0.4 * hypot(hypot(c[0], c[1]), 1.0)];
+    let left = crate::roof_with_a_valley::stays(b, to, &[a, c, d]);
+    assert!((left - 0.436_644_471).abs() < 1e-8, "{left}");
+    for (past, stays) in [(PastEnd::AsBefore, 0.0), (PastEnd::Stop, left)] {
+        let made = with_cx(Proofs::Prove, |cx| {
+            offset_faces_with(&body, &ask, Join::Extend, past, cx)
+        });
+        let made = made.unwrap();
+        let (mut s, mut n) = (Scratch::new(), Budget::unlimited());
+        let rel = RelAccuracy::new(1e-12).unwrap();
+        let v = volume(&made.body, rel, &mut s, &mut n, &Stop::new()).unwrap();
+        let want = 14_188.836_972_130 + stays;
+        assert!((v.value - want).abs() < 1e-6, "{past:?}: {}", v.value);
     }
 }
 
@@ -653,9 +658,9 @@ fn passed_after([c, h]: [f64; 2], wide: [f64; 2], picks: &[&[usize]], shorts: &[
 /// the one over the slope: 0.78 of the way.
 ///
 /// The width decides whether the end stays (D190), not the way: 1e-5 of way leaves 7.8e-6, so the end goes, and the
-/// report says so; exactly 1e-5, 1.02e-5 and 1.1e-5 of width stay. Up to exactly 1e-5 the winding joins planes and
-/// corners that near, and from 1.2e-5 of way to that width it refuses what that leaves: nothing is dropped unsaid.
-/// At exactly 1e-5 the full check cannot tell the width from its own allowance along the end's edges (`EdgeAlongChain`), and finds nothing else. The volume, with
+/// report says so; 1e-5, 1.02e-5 and 1.1e-5 of width stay (exactly 1e-5 since PF10945). Under that the winding joins
+/// planes and corners that near, and from 1.2e-5 of way, 9.4e-6 of width, it refuses what that leaves: nothing is
+/// dropped unsaid. The volume, with
 /// `w = sqrt(2) d` and by layers across x, is
 /// `20 * 20 * 17 - 20 * 0.5 * 0.3 / 2 + 0.6 w^3 / 6`.
 #[test]
@@ -695,11 +700,7 @@ fn an_end_goes_by_the_width_that_is_left_of_it() {
             let made = made.unwrap_or_else(|e| panic!("{way}: {e}"));
             with_cx(Proofs::Prove, |cx| {
                 let check = scx_check::check(&made.body, cx, Scope::Full).unwrap();
-                let at_limit = way.to_bits() == (1e-5 / share).to_bits();
-                let limit = |u: &Undecided| matches!(u, Undecided::EdgeAlongChain { .. });
-                let clean = check.is_clean()
-                    || (at_limit && check.list.is_empty() && check.undecided.iter().all(limit));
-                assert!(clean, "{way}: {check:?}");
+                assert!(check.is_clean(), "{way}: {check:?}");
             });
             let w = 2.0_f64.sqrt() * way;
             let want = 6800.0 - 1.5 + 0.1 * w * w * w;

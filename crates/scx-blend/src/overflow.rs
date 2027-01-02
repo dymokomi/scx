@@ -77,6 +77,7 @@ use scx_surface::{Closed, Plane, Surface, pcurve_of};
 
 use crate::chain::{decide_sides, read};
 use crate::flat::Halt;
+use crate::geom::padded;
 use crate::{
     BlendAsk, BlendFace, CornerKind, EndKind, FaceEnd, FaceRail, GeomError, InsertError, JoinKind,
     Leave, Overflow, Plan, PlanError, Rib, Run,
@@ -90,9 +91,6 @@ mod tests;
 /// How far a prismatic support's direction may lean off the far edge's (row `PF1871`): the
 /// pin's `fillet_tangent_rollover::DIR_TOL`, ported as it is.
 const DIR_TOL: f64 = 1.0e-9;
-
-/// The share of each side an end face's box is widened by before its cut.
-const PAD: f64 = 0.25;
 
 /// Why the pin refuses an overflow it classifies before building it ([`InsertError::NoRoom`],
 /// the pin's `choose_cliff_overflow` and its `NoRoomReason`s, row `PF4427`): a refusal of the
@@ -108,6 +106,8 @@ pub enum NoRoomWhy {
     /// side edges share its convexity, where the pin's end corner hands the end to its global
     /// merge (`make_nx1_corner_topology`): the pin's `OverflowWithGlobalMerge`, "the fillet
     /// ends on more than one face (not supported together)".
+    /// The blend runs on past such faces and is cut at each (row `PF13001`, pin #39523); this is
+    /// the answer where that is not built.
     OverflowWithGlobalMerge {
         /// The end's vertex.
         vertex: VertexId,
@@ -298,9 +298,10 @@ impl SeamsHeld {
     pub(crate) const fn by(overflow: &Overflow) -> Self {
         match *overflow {
             // a circle's own two are read when a plan is inserted, never in one
-            Overflow::Unsettled { .. } | Overflow::UsesUp { .. } | Overflow::Touches { .. } => {
-                Self::Unsettled
-            }
+            Overflow::Unsettled { .. }
+            | Overflow::UsesUp { .. }
+            | Overflow::Touches { .. }
+            | Overflow::Cusp { .. } => Self::Unsettled,
             Overflow::Leaves { leave, .. } => Self::Meets {
                 face: leave.onto(),
                 at: Some(leave.point()),
@@ -384,6 +385,13 @@ pub enum RollWhy {
         /// The wall's foot.
         edge: EdgeId,
     },
+    /// The blend is wider than the face between its edge and `edge`, where the round at a wall's
+    /// foot begins, and it turns into another asked edge (row `PF12542`): rolled on over the foot
+    /// it is not built together with the corner. A blend no wider than that face builds.
+    PastFoot {
+        /// The edge where the round at the wall's foot begins.
+        edge: EdgeId,
+    },
     /// The rounds of a closed ring of edges about `face`, a net, leave it across its rim (row
     /// `PF7501`): the crease trim of their sheet, its corners made on the net traced past the
     /// rim (`crease_sheet`'s ring), is not built.
@@ -403,6 +411,13 @@ pub enum RollWhy {
         at: Option<Point3>,
         /// The face it leaves onto, where it leaves partway.
         onto: Option<FaceId>,
+    },
+    /// The chain ends on `face` where its foot changes support, so `face` cuts the section the
+    /// change is at between its two feet (#2724): the sheet of the pieces on either side, run on
+    /// past `face` ([`crate::crease_sheet::cut_seam`]), is not one its trim takes.
+    PartedEnd {
+        /// The end face.
+        face: FaceId,
     },
     /// An edge the roll trims or checks against is not a line.
     NotLine {
@@ -434,6 +449,12 @@ pub enum RollWhy {
     /// The new boundary on `face` would cross another of its edges, or a new end falls off
     /// the edge it trims (as where both rails leave their faces).
     Blocked {
+        /// The face.
+        face: FaceId,
+    },
+    /// The blend would run on past an end of its edge on several faces, and `face` is not proved to
+    /// stand clear of its section there: a wall that leans back over it farther on (row `PF13001`).
+    Leans {
         /// The face.
         face: FaceId,
     },
@@ -599,6 +620,7 @@ impl RollWhy {
     pub(crate) fn on(mut self, to: &dyn Fn(EdgeId) -> EdgeId) -> Self {
         if let Self::FarEdge { edge, .. }
         | Self::WallFoot { edge, .. }
+        | Self::PastFoot { edge }
         | Self::NotLine { edge, .. }
         | Self::Short { edge, .. }
         | Self::Rollover { edge, .. }
@@ -612,6 +634,11 @@ impl RollWhy {
         | Self::LensUnresolved { edge, .. } = &mut self
         {
             *edge = to(*edge);
+        }
+        if let Self::StripBelowResolution { strip: other, .. }
+        | Self::LensUnresolved { other, .. } = &mut self
+        {
+            *other = to(*other);
         }
         self
     }
@@ -706,6 +733,11 @@ impl fmt::Display for RollWhy {
                 "a rail runs off the face of every edge of the chain, and the trim there is not \
                  built"
             ),
+            Self::PartedEnd { .. } => write!(
+                f,
+                "the end face cuts the blend where its contact line passes from one face to the \
+                 next, and the trim there is not built"
+            ),
             Self::NotLine { .. } => write!(f, "the edge is not a line"),
             Self::NotStrip { .. } => write!(f, "the face is not a strip along the edge"),
             Self::Crowded { .. } => {
@@ -713,6 +745,12 @@ impl fmt::Display for RollWhy {
             }
             Self::NoCrossing => write!(f, "the ball does not cross the face across once"),
             Self::Blocked { .. } => write!(f, "the new boundary on the face is blocked"),
+            Self::Leans { .. } => {
+                write!(
+                    f,
+                    "a face at the end may lean back over the blend run on past it"
+                )
+            }
             Self::Interacts { chain } => write!(f, "chain {chain} changes the same faces"),
             Self::NotExact => write!(f, "the round is not its cylinder"),
             Self::CornerApart => {
@@ -744,6 +782,12 @@ impl fmt::Display for RollWhy {
             Self::WallFoot { .. } => write!(
                 f,
                 "whether the blend runs in under the wall standing at the edge is not decided"
+            ),
+            Self::PastFoot { .. } => write!(
+                f,
+                "the blend is wider than the face between its edge and the rounded foot of the wall \
+                 beside it, and rolled on over that foot it is not built together with a corner of \
+                 the request"
             ),
             Self::NarrowEnd { .. } => write!(
                 f,
@@ -1819,7 +1863,8 @@ pub fn plan_overflow(
             | Overflow::End { .. }
             | Overflow::Crosses { .. }
             | Overflow::UsesUp { .. }
-            | Overflow::Touches { .. } => {
+            | Overflow::Touches { .. }
+            | Overflow::Cusp { .. } => {
                 return Err(refuse(RollWhy::Partway));
             }
             Overflow::Off { chain, edge, face } => {
@@ -1955,6 +2000,10 @@ pub fn plan_overflow(
         let strip = match at.strip(Some(r.far), budget, stop)? {
             Ok(x) if x.far == r.far && x.onto == r.onto => x,
             Ok(_) => return Err(refuse(RollWhy::NotStrip { face: r.off })),
+            // at a turn into another asked edge the strip is not read: what ends it is named
+            Err(RollWhy::Crowded { .. }) if rounded_foot(body, r.onto) => {
+                return Err(refuse(RollWhy::PastFoot { edge: r.far }));
+            }
             Err(why) => return Err(refuse(why)),
         };
         // an open end (row PF1871) has no side edge, far vertex or trim: the end face keeps
@@ -2031,6 +2080,11 @@ fn owners(
         first.entry(e).or_insert(chain);
     }
     Ok(first)
+}
+
+/// Whether the face `f` is hollow, a cylinder with its material outside: the round at a wall's foot.
+fn rounded_foot(body: &Brep, f: FaceId) -> bool {
+    scx_bodyq::cylinder_face(body, f).is_ok_and(|c| !c.material_toward_axis)
 }
 
 /// The edge of the face `onto` at the vertex `v` other than those `gone`, if there is one; more are
@@ -3542,7 +3596,7 @@ impl At<'_> {
             pts.push(Point2::new(x.min(), y.min()));
             pts.push(Point2::new(x.max(), y.max()));
         }
-        let fe = bounds(&pts)
+        let fe = Extent2d::hull(pts)
             .and_then(|b| padded(&b))
             .ok_or_else(|| general.clone())?;
         let mut on = Vec::with_capacity(6);
@@ -3552,7 +3606,7 @@ impl At<'_> {
                 on.push(r.on_blend().point(t));
             }
         }
-        let re = bounds(&on)
+        let re = Extent2d::hull(on)
             .and_then(|b| padded(&b))
             .ok_or_else(|| general.clone())?;
         let reach = 4.0 * self.tol;
@@ -3700,19 +3754,6 @@ fn crosses(q: &[Point3; 4], m: &[Vec3; 4], a: Point3, b: Point3, tol: f64) -> bo
     lo < hi
 }
 
-/// The box of `points`.
-fn bounds(points: &[Point2]) -> Option<Extent2d> {
-    let (mut lo, mut hi) = (
-        Point2::new(f64::INFINITY, f64::INFINITY),
-        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    );
-    for p in points {
-        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
-    Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y)
-}
-
 /// The ring the closed rim `rim` (one edge or several) bounds with the closed edge `far`, for a
 /// traced roll: a face of those edges, and of one seam between them if it is cut. Read from the
 /// topology alone, so the ring may be of any surface: a wall (row `PF1272`), a flat ring (row
@@ -3843,14 +3884,6 @@ fn ring(
     }))
 }
 
-/// `b` widened by [`PAD`] of each side (and a little where a side has no width).
-fn padded(b: &Extent2d) -> Option<Extent2d> {
-    let (x, y) = (b.x_interval(), b.y_interval());
-    let px = PAD * x.length() + 1e-6;
-    let py = PAD * y.length() + 1e-6;
-    Extent2d::from_bounds(x.min() - px, y.min() - py, x.max() + px, y.max() + py)
-}
-
 /// The way a circle runs about its frame's axis.
 fn turn(c: &scx_curve::Circle) -> Vec3 {
     let z: Vec3 = c.frame().z().into();
@@ -3919,8 +3952,10 @@ impl scx_brep::Located for RollWhy {
             }
             | Self::TracedWall { face }
             | Self::NetRing { face }
+            | Self::PartedEnd { face }
             | Self::NotStrip { face }
             | Self::Blocked { face }
+            | Self::Leans { face }
             | Self::Level { face }
             | Self::Folds { face }
             | Self::Outgrown { face, .. }
@@ -3932,6 +3967,7 @@ impl scx_brep::Located for RollWhy {
             Self::NotLine { edge }
             | Self::FarEdge { edge }
             | Self::WallFoot { edge }
+            | Self::PastFoot { edge }
             | Self::Short { edge }
             | Self::RunsInto { edge }
             | Self::PastAxis { edge }

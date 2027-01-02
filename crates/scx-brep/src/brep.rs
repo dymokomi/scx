@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use scx_base::union_find;
 use scx_num::cert::{Basis, Recorded};
 use scx_num::extent3d::Extent3d;
 use scx_num::units::Resolution;
@@ -18,6 +19,7 @@ use crate::draft::Draft;
 use crate::id::{EdgeId, Entity, FaceId, IdMap, RegionId, ShellId, VertexId};
 use crate::line_piece::LinePiece;
 use crate::op::{Removed, owing};
+use crate::paying::READ_PER_UNIT;
 use crate::record::{EdgeAdj, EdgeGeom, EdgeShape, FaceRecord, ShellRecord};
 use crate::table::{Id, Table};
 use crate::tables::Tables;
@@ -89,6 +91,9 @@ impl Brep {
     /// Whether the closed shells' sides were checked by [`Draft::finish`]
     /// or carried from such bodies by [`Draft::finish_sides_carried`].
     /// False means the orientation is unknown, as after [`Draft::finish_unoriented`].
+    ///
+    /// True does not say that every closed shell has a side: one that counts as flat passes the
+    /// check either way round ([`Draft::finish`] says which).
     #[must_use]
     pub const fn sides_hold(&self) -> bool {
         self.oriented
@@ -393,17 +398,6 @@ impl Brep {
         // a shell left in pieces is one shell a piece: faces joined at a common vertex (as
         // the finish check joins them) stay in one
         let mut parent: Vec<usize> = (0..sides.len()).collect();
-        let root = |parent: &mut Vec<usize>, mut i: usize| {
-            while let Some(&p) = parent.get(i).filter(|&&p| p != i) {
-                if let Some(&g) = parent.get(p)
-                    && let Some(slot) = parent.get_mut(i)
-                {
-                    *slot = g;
-                }
-                i = p;
-            }
-            i
-        };
         let mut at: Vec<(VertexId, usize)> = Vec::new();
         for (i, &(f, _)) in sides.iter().enumerate() {
             if let Some(face) = self.face(f) {
@@ -420,16 +414,13 @@ impl Brep {
             if let [(v0, a), (v1, b)] = *w
                 && v0 == v1
             {
-                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-                if let Some(slot) = parent.get_mut(ra.max(rb)) {
-                    *slot = ra.min(rb);
-                }
+                union_find::join(&mut parent, a, b);
             }
         }
         let mut draft = self.edit();
         // each piece after a shell's first gets a shell of its own in the same region
         let shell_and_piece: Vec<(ShellId, usize)> = (sides.iter().enumerate())
-            .map(|(i, &(_, s))| (s, root(&mut parent, i)))
+            .map(|(i, &(_, s))| (s, union_find::root(&mut parent, i)))
             .collect();
         let (moves, from) = moved_pieces(&shell_and_piece);
         let to: Vec<Option<ShellId>> = from
@@ -646,6 +637,37 @@ impl Brep {
         Ok(())
     }
 
+    /// The live faces in id order, for a caller that pays: `pay` is told a unit before every 16
+    /// slots, freed ones too.
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives, which ends the walk.
+    pub fn faces_by<E>(&self, pay: impl FnMut(usize) -> Result<(), E>) -> Result<Vec<Face<'_>>, E> {
+        live_by(&self.t.faces, pay, |id| self.face(id))
+    }
+
+    /// The live edges, as [`Brep::faces_by`] gives the faces.
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives, which ends the walk.
+    pub fn edges_by<E>(&self, pay: impl FnMut(usize) -> Result<(), E>) -> Result<Vec<Edge<'_>>, E> {
+        live_by(&self.t.edges, pay, |id| self.edge(id))
+    }
+
+    /// The live vertices, as [`Brep::faces_by`] gives the faces.
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives, which ends the walk.
+    pub fn vertices_by<E>(
+        &self,
+        pay: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<Vertex<'_>>, E> {
+        live_by(&self.t.vertices, pay, |id| self.vertex(id))
+    }
+
     /// Pays for the edges at each vertex ([`Vertex::edges`]) and finds them, so that the reads after it are
     /// short: a unit for each slot of the tables they are found from, told before they are read and the same
     /// whether or not an earlier read has found them.
@@ -667,6 +689,14 @@ impl Brep {
         }
         self.cells.adjacency(t);
         Ok(())
+    }
+
+    /// Whether the tables that find an edge's use on a face of many uses have been begun, for tests of
+    /// what a read builds.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_use_tables(&self) -> bool {
+        self.cells.has_uses()
     }
 
     /// The face box tree [`faces_meeting`](Self::faces_meeting) walks, read-only: for a
@@ -1025,6 +1055,22 @@ impl Brep {
     pub(crate) fn meetings(&self) -> &crate::meeting::Meetings {
         self.cells.meetings()
     }
+}
+
+/// The live records of `table` as `look` shows them, [`READ_PER_UNIT`] slots paid for before they are gone through.
+fn live_by<I: Id, T, V, E>(
+    table: &Table<I, T>,
+    mut pay: impl FnMut(usize) -> Result<(), E>,
+    look: impl Fn(I) -> Option<V>,
+) -> Result<Vec<V>, E> {
+    let mut live = Vec::new();
+    for slot in 0..table.slots() {
+        if slot % READ_PER_UNIT == 0 {
+            pay(1)?;
+        }
+        live.extend(table.at(slot).and_then(|(id, _)| look(id)));
+    }
+    Ok(live)
 }
 
 /// The same iterator drives both the id map and the corresponding

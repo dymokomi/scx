@@ -23,6 +23,7 @@ mod lumps;
 mod open;
 mod radial;
 mod reverse;
+mod rounding;
 mod split;
 mod transform;
 
@@ -313,6 +314,11 @@ impl Draft {
     /// and so is one whose side the volume cannot decide ([`Draft::finish_unoriented`] skips
     /// the check).
     ///
+    /// A shell that holds nothing to the arithmetic's precision (two coincident passes) has no
+    /// side, and is let through either way round. So is one with less than `1e-12` of the cube
+    /// of its length inside if no flat face of it has all of it on one side and its volume does
+    /// not stand clear of rounding. [`Draft::shells_enclose`] says `None` of both.
+    ///
     /// # Errors
     ///
     /// [`Unfinished`], holding the draft unchanged and the [`FinishCause`](crate::FinishCause).
@@ -346,11 +352,34 @@ impl Draft {
         res: Resolution,
         sides: Sides,
     ) -> Result<(Brep, Changes), Box<Unfinished>> {
+        self.finish_active(res, sides, None)
+    }
+
+    /// Check a touched edit with independent geometry groups. The caller
+    /// provides a scoped dispatcher. Dropped work is completed on return.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::finish`], in the same order.
+    pub fn finish_scheduled(
+        self,
+        doc: &Document,
+        schedule: &check::Schedule<'_>,
+    ) -> Result<(Brep, Changes), Box<Unfinished>> {
+        self.finish_active(doc.resolution(), Sides::Checked, Some(schedule))
+    }
+
+    fn finish_active(
+        self,
+        res: Resolution,
+        sides: Sides,
+        schedule: Option<&check::Schedule<'_>>,
+    ) -> Result<(Brep, Changes), Box<Unfinished>> {
         if !self.touched.applies(res) {
             return self.finish_whole(res, sides);
         }
         let check = matches!(sides, Sides::Checked);
-        match check::run_touched(&self.t, &self.pending, res, &self.touched, check) {
+        match check::run_touched(&self.t, &self.pending, res, &self.touched, check, schedule) {
             Ok((dirty, owed)) => {
                 let seed = self.touched.seed(dirty);
                 let written = self.log.written_faces();
@@ -714,13 +743,32 @@ impl Draft {
     /// The length of `edge` where [`Draft::finish`] refuses it as too short under `doc`
     /// ([`GeometryCause::EdgeTooShort`](crate::GeometryCause::EdgeTooShort), the same rule): for a caller that
     /// takes such an edge out first. `None` where it is long enough, has no curve or a pending one, or the
-    /// draft does not hold it.
+    /// draft does not hold it. `at` is [`Self::farthest_vertex`]'s.
     #[must_use]
-    pub fn edge_short(&self, edge: EdgeId, doc: &Document) -> Option<scx_num::units::Length> {
+    pub fn edge_short(
+        &self,
+        edge: EdgeId,
+        doc: &Document,
+        at: [f64; 3],
+    ) -> Option<scx_num::units::Length> {
         if self.pending.contains(&edge) {
             return None;
         }
-        check::edge_short(self.t.edges.get(edge)?, doc.resolution())
+        check::edge_short(&self.t, self.t.edges.get(edge)?, doc.resolution(), at)
+    }
+
+    /// The largest coordinate of the draft's vertices on each axis, for [`Self::edge_short`]. `pay` is told
+    /// of every slot of a vertex, a freed one too, before they are read.
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives.
+    pub fn farthest_vertex<E>(
+        &self,
+        mut pay: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<[f64; 3], E> {
+        crate::content::in_blocks(self.t.vertices.slots(), &mut pay)?;
+        Ok(check::farthest_vertex(&self.t))
     }
 
     // Removing.
@@ -1204,6 +1252,12 @@ impl Draft {
         self.at().faces()
     }
 
+    /// The faces the draft wrote or added so far, without a look at any other: a walk over these
+    /// costs what was edited, not what the body has. One removed since may still be named.
+    pub fn faces_written(&self) -> impl Iterator<Item = FaceId> + '_ {
+        self.log.faces_written(self.t.faces.slots())
+    }
+
     /// The live edges in id order.
     pub fn edges(
         &self,
@@ -1216,6 +1270,12 @@ impl Draft {
     #[must_use]
     pub fn edge_slots(&self) -> usize {
         self.t.edges.slots()
+    }
+
+    /// The slots of the draft's faces, edges and vertices, the deleted ones' included: what a copy of
+    /// its tables goes over.
+    pub(crate) fn slots(&self) -> usize {
+        self.t.faces.slots() + self.t.edges.slots() + self.t.vertices.slots()
     }
 
     /// The live vertices in id order.

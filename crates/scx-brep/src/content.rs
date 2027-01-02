@@ -670,7 +670,14 @@ fn edge_use(w: &mut dyn Words, u: &EdgeUse) {
 
 /// Whether two surfaces have the same content (module doc), as a face's content holds it.
 pub(crate) fn same_surface(a: &Surface, b: &Surface) -> bool {
-    core::ptr::eq(a, b) || same_words(a, b, surface)
+    core::ptr::eq(a, b)
+        || matches!((a,b),(Surface::Nurbs(p),Surface::Nurbs(q)) if core::ptr::eq(p.as_ref(), q.as_ref()))
+        || same_words(a, b, surface)
+}
+
+/// [`same_surface`] for a caller that pays, as [`same_face_by`].
+fn same_surface_by<E>(a: &Surface, b: &Surface, pay: &mut Pay<'_, E>) -> Result<bool, E> {
+    Ok(core::ptr::eq(a, b) || same_words_by(a, b, surface, pay)?)
 }
 
 /// Whether two uses have the same content (module doc), as a face's content holds each.
@@ -750,6 +757,32 @@ pub(crate) fn same_edge(a: &EdgeGeom, b: &EdgeGeom) -> bool {
     }
     if cells_differ(a.cells.content().get(), b.cells.content().get()) {
         return false;
+    }
+    // A changed span or endpoint already disproves equality, without
+    // serializing every pole of a long shared curve. For identical
+    // immutable splines only the interval and accuracy remain to read.
+    if let (
+        EdgeShape::Curve {
+            curve: Curve::Nurbs(x),
+            interval: u,
+        },
+        EdgeShape::Curve {
+            curve: Curve::Nurbs(y),
+            interval: v,
+        },
+    ) = (&a.shape, &b.shape)
+    {
+        if u.min().to_bits() != v.min().to_bits()
+            || u.max().to_bits() != v.max().to_bits()
+            || x.points().len() != y.points().len()
+            || x.points().first() != y.points().first()
+            || x.points().last() != y.points().last()
+        {
+            return false;
+        }
+        if core::ptr::eq(x.as_ref(), y.as_ref()) {
+            return same_words(a, b, |w, g| recorded(w, g.accuracy.as_deref()));
+        }
     }
     same_words(a, b, edge)
 }
@@ -974,6 +1007,20 @@ impl Face<'_, Finished> {
     pub fn same_surface(self, other: Face<'_, Finished>) -> bool {
         same_surface(&self.rec.surface, &other.rec.surface)
     }
+
+    /// [`Face::same_surface`], paid for by what the surfaces store: `pay` is told how many units are read
+    /// next, eight stored numbers a unit, at most 1,024 units at a time.
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives, which ends the reading.
+    pub fn same_surface_by<E>(
+        self,
+        other: Face<'_, Finished>,
+        mut pay: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        same_surface_by(&self.rec.surface, &other.rec.surface, &mut pay)
+    }
 }
 
 impl Edge<'_, Finished> {
@@ -989,6 +1036,25 @@ impl Edge<'_, Finished> {
     #[must_use]
     pub fn same_content(self, other: Edge<'_, Finished>) -> bool {
         same_edge(self.geom, other.geom)
+    }
+
+    /// Whether `other` runs on the same curve to the bit, over whatever stretch of it; `false` for a
+    /// collapsed edge. Paid for as [`Face::same_surface_by`].
+    ///
+    /// # Errors
+    ///
+    /// The one `pay` gives, which ends the reading.
+    pub fn same_curve_by<E>(
+        self,
+        other: Edge<'_, Finished>,
+        mut pay: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let (EdgeShape::Curve { curve: a, .. }, EdgeShape::Curve { curve: b, .. }) =
+            (&self.geom.shape, &other.geom.shape)
+        else {
+            return Ok(false);
+        };
+        Ok(core::ptr::eq(a, b) || same_words_by(a, b, curve, &mut pay)?)
     }
 }
 

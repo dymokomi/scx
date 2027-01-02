@@ -435,12 +435,15 @@ fn no_offset_reports_more_work_than_its_limit() {
             costs.push((name, entry, work, least - work));
         }
     }
-    // The work, and how much more than that the least limit is: the check at the
-    // end shares what is left between pairs of faces. A move reads the floor's four sides for a
+    // The work, and how much more than that the least limit is. An offset's gate pays for coming to each pair
+    // of faces, by the loops and uses of the two (row PF13293): 352 to 440 units. A move reads the floor's four sides for a
     // bevel, five units, and the floor and what is beside it for a slide, 19 units
     // (the pick, the cap, 4 uses of 2 faces each, and 5 faces). Past a bore a Boolean that keeps
     // one side of a cut is made, which looks through its sections for a ring's strip: one unit for
-    // up to 64 looks (PF9842).
+    // up to 64 looks (PF9842). It also looks through them for a strip beside a corner: one unit for up to 64
+    // looks (PF12521). It reads both for the circles a ball crosses a wall in, one unit each (PF12791).
+    // And it looks at what each of its points is on, for a place that an edge running along another lacks: a
+    // unit for 64 looks (PF13477), 2 for the slot and 1 for the pocket.
     // Each move also checks the flat rim: one pick, one cap and four edges.
     // An offset looks for rounds that rest on an edge along the floor, 5 units: the pick and its 4 uses,
     // and past its uses for one a hole parts from it, 4.
@@ -467,28 +470,42 @@ fn no_offset_reports_more_work_than_its_limit() {
     // each of its four edges.
     // Each looks for a net in the floor's outline and those of the four walls beside it (issue #1252): 85 units, or 61
     // in a pocket, and a move twice, for one past others and for one whose walls close.
+    // Each but the plain slot's offset makes the space it sweeps as a body, and looks in it for an edge the
+    // Boolean reads as one place (PF10945): 236 units more as measured, 212 for the offset over a bore.
+    // Each move looks for folds that it passes (row PF11566): one for the face asked, then the faces and edges of the
+    // body, until one that isn't flat ends the look. The plain slot has 10 faces and 24 edges. Then come the floor's 4
+    // edges, and the 3 at its first corner, where the walls grow with it and the look ends. That is 42. Past or over
+    // a bore it is 12, and 13 for the pocket, as the bore's wall is among the last faces.
+    // Past a bore each reads the faces the move made, and those beside them, for a foot left hanging (row PF13159):
+    // 116 units, or 84 in a pocket. That is more than the 12 the check at the end wanted there beyond the work.
     let pinned = [
-        ("slot past a bore", "offset", 1369, 0),
-        ("slot past a bore", "move", 1760, 0),
-        ("pocket past a bore", "offset", 1065, 12),
-        ("pocket past a bore", "move", 1350, 0),
-        ("slot over a bore", "offset", 1180, 0),
-        ("slot over a bore", "move", 1207, 0),
-        ("slot", "offset", 1030, 0),
-        ("slot", "move", 901, 0),
+        ("slot past a bore", "offset", 2166, 0),
+        ("slot past a bore", "move", 2129, 0),
+        ("pocket past a bore", "offset", 1805, 0),
+        ("pocket past a bore", "move", 1687, 0),
+        ("slot over a bore", "offset", 1788, 0),
+        ("slot over a bore", "move", 1455, 0),
+        ("slot", "offset", 1382, 0),
+        ("slot", "move", 1179, 0),
     ];
     // Add the shelf searches to the pinned construction costs.
     // The slot has 24 wall uses and the pocket 16, plus four rim
     // uses each. Every inward offset and move checks for an existing split,
     // and reads the rim once before for what counts as one wall.
     // A bore excludes the planar join.
+    // The look for rounds in an S beside the flat (#3771) is a unit for each of its four edges, and for a
+    // move the pick and those edges once more. A move looks for a short wall on nets too: the pick and those
+    // edges a third time (#3892).
     let pinned = pinned.map(|(name, entry, work, extra)| {
         let shelf = match (name, entry) {
             ("pocket past a bore", "move") => 8 + 16 + 4,
             ("slot", "offset") | (_, "move") => 8 + 24 + 4,
             _ => 8,
         };
-        (name, entry, work + shelf, extra)
+        let look = if entry == "move" { 14 } else { 4 };
+        // The reading of the ends that the flat goes past (D211).
+        let ends = if name == "pocket past a bore" { 31 } else { 52 };
+        (name, entry, work + shelf + look + ends, extra)
     });
     assert_eq!(costs, pinned);
 }

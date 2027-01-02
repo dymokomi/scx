@@ -24,11 +24,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scx_curve::{Curve, Curve2};
+use scx_curve::{Curve, Curve2, CurveError};
+use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Recorded;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::Sense;
+use scx_num::key_bits;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
@@ -148,6 +150,47 @@ impl FaceRecord {
             .map(|m| m.uv)
     }
 
+    /// Where a piece of this face was made: the box this face keeps ([`FaceRecord::made_box`]), else its own
+    /// region. `None` on a surface that is not analytic, whose extension grows from no box.
+    #[must_use]
+    pub fn made_for_pieces(&self) -> Option<Extent2d> {
+        if !self.surface.is_analytic() {
+            return None;
+        }
+        self.made_box().or_else(|| self.uv_extent())
+    }
+
+    /// [`FaceRecord::made_for_pieces`], the search for the region paid for from `budget`, one unit a
+    /// cell of it, and ended by `stop`. A face that keeps its box costs nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CurveError::Exhausted`] or [`CurveError::Stopped`] if interrupted.
+    pub fn made_for_pieces_within(
+        &self,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Extent2d>, CurveError> {
+        if !self.surface.is_analytic() {
+            return Ok(None);
+        }
+        if let Some(made) = self.made_box() {
+            return Ok(Some(made));
+        }
+        match self.extent_within(budget, stop) {
+            Err(e @ (CurveError::Exhausted(_) | CurveError::Stopped)) => Err(e),
+            found => Ok(found.ok().flatten()),
+        }
+    }
+
+    /// This record as a piece of a face made over `uv` on this record's surface: what an edit
+    /// writes that builds the piece anew, in a draft that does not start with the face it is of.
+    #[must_use]
+    pub fn made_on(mut self, uv: Option<Extent2d>) -> Self {
+        self.made_over = uv.map(|uv| Arc::new(MadeOver::new(self.surface.clone(), uv)));
+        self
+    }
+
     /// The shell on `side`.
     #[must_use]
     pub const fn side(&self, side: FaceSide) -> ShellId {
@@ -163,9 +206,10 @@ impl FaceRecord {
 /// rounded), which its extension grows from (`SmFeatureExecutive::ExtSurfaceRebuild`'s
 /// `extended_sides` over every side). A draft's finish keeps it on a face written while it
 /// stays on the same surface, and on each piece of its split ([`Draft::finish`]): the face's
-/// region before that first write, or the box it already kept. A transform maps it. It is
-/// the face's history, not its shape: no check, compare, cell or record file reads it; only a
-/// deletion's extended closure grows its rings from it (row PF4971).
+/// region before that first write, or the box it already kept. A transform maps it, a turned seam
+/// turns it, and a Boolean gives it to the pieces of its second operand's faces ([`FaceRecord::made_on`]). It is
+/// the face's history, not its shape: no check, compare, cell or record file reads it; the
+/// operations that run a face on past its end do (row PF4971).
 ///
 /// [`Draft::finish`]: crate::Draft::finish
 #[derive(Debug, Clone, PartialEq)]
@@ -479,7 +523,6 @@ struct RunKey([u64; 3], [[u64; 11]; 2]);
 
 impl RunKey {
     fn of(run: &CrossingRun) -> Self {
-        let word = |x: f64| (x + 0.0).to_bits();
         let [a, b] = run.walls.map(|c| {
             let f = c.frame();
             let (o, x, z) = (f.origin(), f.x().as_vec(), f.z().as_vec());
@@ -487,13 +530,13 @@ impl RunKey {
                 Sense::Forward => 0,
                 Sense::Reversed => 1,
             };
-            let [ox, oy, oz] = [o.x, o.y, o.z].map(word);
-            let [xx, xy, xz] = [x.x, x.y, x.z].map(word);
-            let [zx, zy, zz] = [z.x, z.y, z.z].map(word);
-            let r = word(c.radius().mm());
+            let [ox, oy, oz] = [o.x, o.y, o.z].map(key_bits);
+            let [xx, xy, xz] = [x.x, x.y, x.z].map(key_bits);
+            let [zx, zy, zz] = [z.x, z.y, z.z].map(key_bits);
+            let r = key_bits(c.radius().mm());
             [ox, oy, oz, xx, xy, xz, zx, zy, zz, r, sense]
         });
-        let at = [run.at.x, run.at.y, run.at.z].map(word);
+        let at = [run.at.x, run.at.y, run.at.z].map(key_bits);
         Self(at, if a <= b { [a, b] } else { [b, a] })
     }
 }

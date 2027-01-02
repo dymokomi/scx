@@ -8,7 +8,7 @@
 //!    conic form for [`crossings`]. Cubics and Béziers are cut as chords first
 //!    ([`boolean_chorded`]).
 //! 2. **Cuts.** Every pair of atoms whose boxes meet is crossed; each meet, and the two ends
-//!    of each shared stretch, cuts both atoms. Points within the resolution of each other
+//!    of each shared stretch, cuts both atoms. Points less than a resolution apart
 //!    are one vertex, and an operand's own ends are the vertices they sit at.
 //! 3. **Sides.** The pieces between cuts are grouped where two lie on one curve. Each group
 //!    knows, for each operand, the regions on its left and on its right: from the operand's
@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use scx_algo::box_tree::BoxTree;
+use scx_base::error::ErrorKind;
 use scx_base::hash::FixedState;
 use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::cert::{Basis, Owed};
@@ -39,15 +40,19 @@ use scx_num::frame::Sense;
 use scx_num::units::Resolution;
 use scx_num::vector2d::Point2;
 
-use crate::contact::joint_reach;
+use crate::contact::{Shape, joint_reach, point_clear};
 use crate::profiles::{Made, Origin, Restored, at, chords, exact_loop_on};
 use scx_num::vector2d::Vec2;
 
+mod beside;
 mod conic;
+#[cfg(test)]
+mod wall_work;
 use crate::{
     CrossError, Curve2 as Conic, LoopId, Place, PlanarError, Region, Segment, Which, circle_point,
     crossings,
 };
+use beside::Beside;
 use conic::Rq;
 
 /// Both operands, in order.
@@ -96,9 +101,29 @@ pub enum RegionBooleanError {
     /// A traced loop touches itself, or a hole its outer loop, at a point (a disc tangent
     /// inside a square's side leaves the square less the disc pinched at the touch): the
     /// outline is decided, but a region holds no such loop. (The Boolean arranges an
-    /// operand with a pinch, `Region::with_pinches`, and keeps a result's pinch where it is
-    /// an operand's; any other it answers [`RegionBooleanError::Undecided`].)
+    /// operand with a pinch, `Region::with_pinches`, and keeps a result's pinches, its
+    /// operands' or its own.)
     Pinched,
+}
+
+impl RegionBooleanError {
+    /// The cause's kind: [`ErrorKind::Exhausted`] and [`ErrorKind::Cancelled`] for the budget and
+    /// the stop, [`ErrorKind::Defect`] for pieces that do not close, and [`ErrorKind::Unsupported`]
+    /// for the others: valid operands that the arrangement does not settle or does not take.
+    ///
+    /// A caller that knows its operands cannot give a cause (it read them as lines and arcs, say)
+    /// makes that cause a defect of its own, and does not pass it on as a limit.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Exhausted(_) => ErrorKind::Exhausted,
+            Self::Stopped => ErrorKind::Cancelled,
+            Self::Defect => ErrorKind::Defect,
+            Self::Undecided | Self::GeneralCurve | Self::TouchAtResolution | Self::Pinched => {
+                ErrorKind::Unsupported
+            }
+        }
+    }
 }
 
 impl core::fmt::Display for RegionBooleanError {
@@ -108,11 +133,15 @@ impl core::fmt::Display for RegionBooleanError {
             Self::Exhausted(e) => write!(f, "{e}"),
             Self::Stopped => f.write_str("stopped"),
             Self::Defect => f.write_str("the kept pieces do not close into loops"),
-            Self::GeneralCurve => f.write_str("an operand has a cubic or a Bézier"),
+            Self::GeneralCurve => {
+                f.write_str("an operand has a cubic or a Bézier, which is not taken here")
+            }
             Self::TouchAtResolution => {
                 f.write_str("two curves are the resolution apart: whether they touch is undecided")
             }
-            Self::Pinched => f.write_str("a loop touches itself at a point, which no region holds"),
+            Self::Pinched => {
+                f.write_str("an outline that touches itself at a point is not taken here")
+            }
         }
     }
 }
@@ -178,9 +207,14 @@ pub const CHORDED: Basis = Basis::Sampled {
 ///
 /// An operand may have pinches ([`Region::with_pinches`]: a hole touching the outer loop or
 /// another hole at one point), as the pin's operands may be loops passing a point twice
-/// (`p2::join_touching_loops`). A result's loops meeting at such a pinch are kept as a
-/// pinched region, or as regions touching there; a result's loop passing any other point
-/// twice is undecided, as before.
+/// (`p2::join_touching_loops`). Where loops of the answer meet at a point, one of the operands'
+/// pinches or one the operation makes (a hole that touches a side), they are a pinched region, or
+/// regions touching there.
+///
+/// A line and an arc, or two arcs, that come within `res` of each other part way along both touch
+/// there at one point, and so does a cubic or a Bézier beside a line, an arc or a circle; the pin
+/// splits both edges at such a point and glues the two (`test_and_split_two_edges`). A gap of
+/// `res` to within rounding can be undecided.
 ///
 /// # Errors
 ///
@@ -319,6 +353,7 @@ fn arrange_boolean(
     // For each segment of the chorded operands, the operand segment it was cut from, in
     // the order `atoms` reads them.
     let mut cut_from: Vec<u32> = Vec::new();
+    let mut touches = Beside::default();
     let chorded: Option<[Vec<Region>; 2]> = if general {
         let mut piece = 0;
         let mut source = 0;
@@ -329,6 +364,9 @@ fn arrange_boolean(
         // other's lines (PF4970).
         let (lines_a, moved_b) = read_lines(a, &ends_b, b, res);
         let (lines_b, moved_a) = read_lines(b, &ends_a, a, res);
+        // Each operand's curves where they run beside a side of the other, in the order the
+        // segments are numbered.
+        touches = Beside::of(a, b, res, budget, stop)?;
         let mut one = |rs: &[&Region],
                        other: &ChordEnds,
                        read: Read<'_>|
@@ -340,6 +378,7 @@ fn arrange_boolean(
                         origins: &mut origins,
                         source: &mut source,
                         cut_from: &mut cut_from,
+                        beside: &touches.cuts,
                     };
                     chorded_region(r, res, (other, read), &mut at)
                 })
@@ -365,15 +404,29 @@ fn arrange_boolean(
     };
     let atoms = atoms(&sides, chorded.is_some().then_some(cut_from.as_slice()));
     let pairs = across_regions(&atoms, &sides, res);
-    let cuts = cut_pairs(
+    // The operand segments drawn as chords, numbered as `cut_from` numbers them.
+    let chord_srcs: BTreeSet<u32> = if chorded.is_some() {
+        a.iter()
+            .chain(b)
+            .flat_map(|r| core::iter::once(r.outer()).chain(r.holes()))
+            .flat_map(super::region::Loop::segments)
+            .zip(0u32..)
+            .filter_map(|(s, i)| self::chorded(s).then_some(i))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut cuts = cut_pairs(
         &atoms,
         &pairs,
         res,
         Touches::Crossings,
         &|_, _| None,
+        &|p, q| !chord_srcs.contains(&p.src) && !chord_srcs.contains(&q.src),
         budget,
         stop,
     )?;
+    touches.cut_sides(&atoms, res.zone().mm(), &mut cuts, budget, stop)?;
     // Each operand segment, in the order the atoms are numbered by.
     let table: Vec<SegmentSource> = if tracked {
         source_table(a, b)
@@ -389,15 +442,6 @@ fn arrange_boolean(
     )?;
     let mut kept = select(&arrangement, op);
     if chorded.is_some() {
-        // The operand segments drawn as chords, numbered as `cut_from` numbers them.
-        let chord_srcs: BTreeSet<u32> = a
-            .iter()
-            .chain(b)
-            .flat_map(|r| core::iter::once(r.outer()).chain(r.holes()))
-            .flat_map(super::region::Loop::segments)
-            .zip(0u32..)
-            .filter_map(|(s, i)| self::chorded(s).then_some(i))
-            .collect();
         for k in &mut kept {
             k.chord = k.curves.iter().any(|c| chord_srcs.contains(c));
         }
@@ -406,8 +450,12 @@ fn arrange_boolean(
     // A loop passing a vertex of the arrangement twice is cut there, and the point is a pinch
     // of the answer: the pin's brep boolean keeps a face whose loops meet at one vertex
     // (an operand's pinch, or a tool touching the material at a point, PF4662).
+    // Two loops traced apart that pass one vertex are the same answer read the other way (which
+    // piece follows which at a tangent touch can hang on rounding), and pinch there as well.
     let (loops, repeats) = split_at_repeats(loops);
     given.extend(repeats);
+    let mut pay = |units: usize| paid(units, budget, stop);
+    given.extend(shared_vertices(&loops, &mut pay)?);
     given.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
     given.dedup();
     let built = regions(
@@ -434,6 +482,7 @@ fn arrange_boolean(
             }
         },
         &given,
+        &mut pay,
     )
     .map_err(|e| match e {
         RegionBooleanError::Pinched => RegionBooleanError::Undecided,
@@ -679,6 +728,9 @@ struct Chording<'a> {
     origins: &'a mut Vec<Origin>,
     source: &'a mut u32,
     cut_from: &'a mut Vec<u32>,
+    /// The change of each operand segment's cuts beside the other operand's sides ([`Beside`]), by
+    /// `source`.
+    beside: &'a [beside::Change],
 }
 
 /// The even chord ends of one operand's chorded curves (`i / n` of each, ends included, as
@@ -863,7 +915,15 @@ fn even_cuts(seg: &Segment, n: usize) -> Vec<Cut> {
 /// through the other's ends wherever one lies along it. The pin's `test_and_split_two_edges`
 /// splits any edge where a vertex of the other lies within its tolerance, and `common_edges`
 /// takes any two edges between the same vertices within it all along as one.
-fn chord_cuts(seg: &Segment, n: usize, other: &ChordEnds, res: Resolution) -> Vec<Cut> {
+///
+/// `beside` is what changes beside a side of the other operand ([`Beside`]).
+fn chord_cuts(
+    seg: &Segment,
+    n: usize,
+    other: &ChordEnds,
+    beside: Option<&beside::Change>,
+    res: Resolution,
+) -> Vec<Cut> {
     let zone = res.zone().mm();
     // The pin's edge overlap reach: its 2D Boolean (`boolean_2d` on sheets) takes two edges
     // within its kernel's `xsect_tol_3d` (`Tolerances::default`: twice the zone, whatever the
@@ -927,6 +987,16 @@ fn chord_cuts(seg: &Segment, n: usize, other: &ChordEnds, res: Resolution) -> Ve
     if n > 1 {
         below_lines(seg, n, other, near, res, &mut cuts);
     }
+    if let Some(beside) = beside {
+        let even = |i: usize| i as f64 / n as f64;
+        cuts.retain(|&(s, _)| {
+            beside
+                .less
+                .binary_search_by(|&i| even(i).total_cmp(&s))
+                .is_err()
+        });
+        cuts.extend(&beside.more);
+    }
     // At one parameter, the curve's own point wins (a vertex read onto the line, PF4970).
     cuts.sort_by(|x, y| {
         x.0.total_cmp(&y.0)
@@ -977,7 +1047,7 @@ fn read_lines(
         let Segment::Line { start, end } = seg else {
             continue;
         };
-        let cuts = chord_cuts(&seg, 1, other, res);
+        let cuts = chord_cuts(&seg, 1, other, None, res);
         let mut read = false;
         for &(s, f) in cuts.iter().filter(|&&(s, _)| s > 0.0 && s < 1.0) {
             if f != at(&seg, s) {
@@ -1127,7 +1197,10 @@ fn chorded_region(
             let line = matches!(seg, Segment::Line { .. });
             let cuts = match *seg {
                 Segment::Line { start, end } => lines.get(&line_key(start, end)).cloned(),
-                _ if chorded(seg) => Some(chord_cuts(seg, chords(seg), other, res)),
+                _ if chorded(seg) => {
+                    let beside = rec.beside.get(*rec.source as usize);
+                    Some(chord_cuts(seg, chords(seg), other, beside, res))
+                }
                 _ => None,
             };
             if let Some(cuts) = cuts {
@@ -1889,11 +1962,32 @@ fn line_circle(l: &Atom, c: Point2, r: f64) -> Vec<Point2> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Touches {
     /// As the certified crossings give them: a touch whose two roots the arithmetic cannot
-    /// separate is undecided, and one a rounding outside is no meet.
+    /// separate is undecided, and one a rounding outside is no meet. The pairs [`cut_pairs`]
+    /// is told are drawn, not chords, touch as with [`Touches::Decided`].
     Crossings,
     /// As one point of both curves where the gap between them is certified within the
     /// resolution ([`touch`]).
     Decided,
+}
+
+/// What a gap that is the zone to within rounding is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtLimit {
+    /// Refused by name, [`RegionBooleanError::TouchAtResolution`].
+    Refuse,
+    /// No touch: the certified crossings are asked. Exactly the zone is no touch either.
+    Apart,
+}
+
+/// What a distance measured along `across` can be off by as the points `at` and the radius `r`
+/// it is measured between are stored: a few units in the last places, each coordinate counted
+/// by its part along `across` only. No `x` has a part in the distance to a level line, however
+/// far from the origin it is.
+fn stored(across: Vec2, at: &[Point2], r: f64) -> f64 {
+    let most = |of: fn(&Point2) -> f64| at.iter().map(|p| of(p).abs()).fold(0.0, f64::max);
+    let (x, y) = (across.x.abs(), across.y.abs());
+    let len = fmath::hypot(x, y);
+    scx_num::certified::gamma(16) * ((x * most(|p| p.x) + y * most(|p| p.y)) / len + r)
 }
 
 /// Whether two atoms, a line and an arc or two arcs, touch within `zone`: the sliver
@@ -1909,20 +2003,25 @@ pub(crate) enum Touches {
 ///
 /// # Errors
 ///
-/// [`RegionBooleanError::TouchAtResolution`] where the gap is `zone` to within rounding.
-fn touch(p: &Atom, q: &Atom, zone: f64) -> Result<Option<Point2>, RegionBooleanError> {
+/// [`RegionBooleanError::TouchAtResolution`] where the gap is `zone` to within rounding and
+/// `at_limit` refuses it.
+fn touch(
+    p: &Atom,
+    q: &Atom,
+    zone: f64,
+    at_limit: AtLimit,
+) -> Result<Option<Point2>, RegionBooleanError> {
     use scx_num::interval::Ivl;
     let iv = Ivl::from;
     let abs = |x: Ivl| Ivl::new(x.mig(), x.mag());
-    // Some(true) within the zone, Some(false) beyond it, None not certified.
-    let within = |g: Ivl| {
+    // Some(true) within the zone, Some(false) beyond it, None not certified. `rounded` is what
+    // the stored coordinates leave open of the gap.
+    let within = |g: Ivl, rounded: f64| {
         let g = abs(g);
-        if g.hi <= zone {
-            Some(true)
-        } else if g.lo > zone {
-            Some(false)
-        } else {
-            None
+        match at_limit {
+            AtLimit::Apart => Some(g.hi + rounded < zone),
+            AtLimit::Refuse if g.hi <= zone => Some(true),
+            AtLimit::Refuse => (g.lo > zone).then_some(false),
         }
     };
     match (p.geo, q.geo) {
@@ -1932,7 +2031,7 @@ fn touch(p: &Atom, q: &Atom, zone: f64) -> Result<Option<Point2>, RegionBooleanE
             let (wx, wy) = (iv(c.x) - iv(l.a.x), iv(c.y) - iv(l.a.y));
             let len = (dx * dx + dy * dy).sqrt();
             let off = abs(dx * wy - dy * wx) / len;
-            match within(off - iv(r)) {
+            match within(off - iv(r), stored((l.b - l.a).perp(), &[l.a, l.b, c], r)) {
                 None => Err(RegionBooleanError::TouchAtResolution),
                 Some(false) => Ok(None),
                 Some(true) => {
@@ -1950,8 +2049,9 @@ fn touch(p: &Atom, q: &Atom, zone: f64) -> Result<Option<Point2>, RegionBooleanE
             if d.lo <= 2.0 * zone {
                 return Ok(None);
             }
-            let outside = within(d - (iv(r1) + iv(r2)));
-            let inside = within(d - abs(iv(r1) - iv(r2)));
+            let rounded = stored(c2 - c1, &[c1, c2], r1 + r2);
+            let outside = within(d - (iv(r1) + iv(r2)), rounded);
+            let inside = within(d - abs(iv(r1) - iv(r2)), rounded);
             let along = match (outside, inside) {
                 (None, _) | (_, None) => return Err(RegionBooleanError::TouchAtResolution),
                 (Some(false), Some(false)) => return Ok(None),
@@ -2017,16 +2117,30 @@ pub(crate) fn cut(
     stop: &Stop,
 ) -> Result<Cuts, RegionBooleanError> {
     let pairs = near_pairs(atoms, res.zone().mm());
-    cut_pairs(atoms, &pairs, res, touches, touch_at, budget, stop)
+    cut_pairs(
+        atoms,
+        &pairs,
+        res,
+        touches,
+        touch_at,
+        &|_, _| false,
+        budget,
+        stop,
+    )
 }
 
-/// [`cut`] at the given pairs of atoms only.
+/// [`cut`] at the given pairs of atoms only. With [`Touches::Crossings`], a pair that `drawn`
+/// names (both on the operands' own lines and arcs, neither a chord) touches as with
+/// [`Touches::Decided`] all the same, but at the resolution to rounding, where the crossings are
+/// asked: a circle that dips past a side by less than the resolution touches it, as a cubic does
+/// ([`beside`]).
 pub(crate) fn cut_pairs(
     atoms: &[Atom],
     pairs: &[(usize, usize)],
     res: Resolution,
     touches: Touches,
     touch_at: &dyn Fn(&Atom, &Atom) -> Option<Point2>,
+    drawn: &dyn Fn(&Atom, &Atom) -> bool,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Cuts, RegionBooleanError> {
@@ -2039,13 +2153,28 @@ pub(crate) fn cut_pairs(
         };
         let ends_on = |at: &mut BTreeMap<usize, Vec<Point2>>| {
             for (on, atom, end) in [(j, q, p.a), (j, q, p.b), (i, p, q.a), (i, p, q.b)] {
-                if lies_on(atom, end, pad) {
-                    at.entry(on).or_default().push(end);
+                // An end across a straight strip of width `pad` is a distinct vertex.
+                // Do not add a cut on the far side at that end.
+                if !lies_on(atom, end, pad) {
+                    continue;
                 }
+                if touches == Touches::Crossings
+                    && matches!((p.geo, q.geo), (Geo::Line, Geo::Line))
+                    && end != atom.a
+                    && end != atom.b
+                    && point_clear(end, &Shape::new(&Segment::line(atom.a, atom.b)), pad)
+                {
+                    continue;
+                }
+                at.entry(on).or_default().push(end);
             }
         };
-        if touches == Touches::Decided
-            && let Some(pt) = touch(p, q, pad)?
+        let at_limit = match touches {
+            Touches::Decided => Some(AtLimit::Refuse),
+            Touches::Crossings => drawn(p, q).then_some(AtLimit::Apart),
+        };
+        if let Some(at_limit) = at_limit
+            && let Some(pt) = touch(p, q, pad, at_limit)?
         {
             // The crossings, if any, are within the sliver: the touch stands for them.
             let pt = at_end_near(p, q, pt, pad);
@@ -2181,6 +2310,8 @@ pub(crate) struct Vtx {
 pub(crate) struct Vertices {
     reps: Vec<Point2>,
     tol: f64,
+    /// In a region Boolean, two vertices a resolution apart can bound a side.
+    keep_limit: bool,
     /// The vertices of each cell, filed once there are more than `SCAN_LIMIT` vertices.
     /// Only looked up, never walked, so a hash map (the fixed hash) holds them.
     grid: HashMap<(i64, i64), Vec<usize>, FixedState>,
@@ -2201,6 +2332,7 @@ impl Vertices {
         Self {
             reps: Vec::new(),
             tol,
+            keep_limit: false,
             grid: HashMap::with_hasher(FixedState),
             apart: Vec::new(),
             crowd: 0,
@@ -2244,8 +2376,7 @@ impl Vertices {
 
     /// The earliest vertex within `tol` of `p` once the grid is filed.
     fn near_filed(&self, p: Point2) -> Option<usize> {
-        let tol = self.tol;
-        let within = |id: &usize| self.reps.get(*id).is_some_and(|r| dist(*r, p) <= tol);
+        let within = |id: &usize| self.reps.get(*id).is_some_and(|r| self.same(*r, p));
         let Some((u, v)) = self.cell(p) else {
             return (0..self.reps.len()).find(|id| within(id));
         };
@@ -2265,13 +2396,21 @@ impl Vertices {
         best
     }
 
+    fn same(&self, a: Point2, b: Point2) -> bool {
+        if self.keep_limit {
+            crate::cert::shorter(a, b, self.tol)
+        } else {
+            dist(a, b) <= self.tol
+        }
+    }
+
     /// The earliest vertex within `tol` of `p`.
     pub(crate) fn find(&self, p: Point2) -> Option<Vtx> {
         if self.reps.len() <= SCAN_LIMIT {
             self.reps
                 .iter()
                 .enumerate()
-                .find(|(_, r)| dist(**r, p) <= self.tol)
+                .find(|(_, r)| self.same(**r, p))
                 .map(|(id, at)| Vtx { id, at: *at })
         } else {
             self.near_filed(p)
@@ -2391,7 +2530,11 @@ pub(crate) fn mid(geo: Geo, p: Point2, q: Point2) -> Point2 {
 /// The pieces of the atoms between cuts, grouped where several lie on one curve between the
 /// same two vertices: each group is the pieces that coincide.
 pub(crate) fn pieces(atoms: &[Atom], cuts: &Cuts, zone: f64) -> Vec<Vec<Sub>> {
-    let mut verts = Vertices::new(zone);
+    pieces_with(atoms, cuts, Vertices::new(zone))
+}
+
+fn pieces_with(atoms: &[Atom], cuts: &Cuts, mut verts: Vertices) -> Vec<Vec<Sub>> {
+    let zone = verts.tol;
     let ends: Vec<(Vtx, Vtx)> = atoms
         .iter()
         .map(|a| (verts.of(a.a), verts.of(a.b)))
@@ -2465,7 +2608,11 @@ fn arrange(
             *slot = Some(slot.map_or(a.bbox, |b| b.join(&a.bbox)));
         }
     }
-    let groups_of = pieces(atoms, cuts, zone);
+    let verts = Vertices {
+        keep_limit: true,
+        ..Vertices::new(zone)
+    };
+    let groups_of = pieces_with(atoms, cuts, verts);
     let mut groups = Vec::new();
     let mut pieces_of = vec![0; sources];
     for members in groups_of {
@@ -2526,7 +2673,10 @@ fn arrange(
                 if far {
                     continue;
                 }
-                let at = match (p.classify(m).map(|at| by_ends(p, &rep, at)), points) {
+                let read = |q| {
+                    p.classify_band(q, p.resolution().zone().mm(), matches!(rep.geo, Geo::Line))
+                };
+                let at = match (read(m).map(|at| by_ends(&read, &rep, at)), points) {
                     (Ok(Place::Boundary), Some(fine)) => p.classify_within(m, fine.zone().mm()),
                     (at, _) => at,
                 };
@@ -2568,19 +2718,18 @@ pub(crate) struct Kept {
     pub(crate) chord: bool,
 }
 
-/// Where piece `rep` lies against region `p`, given `at`, where its midpoint lies: where the
-/// midpoint is within the resolution of `p`'s boundary, where an end proved clear of it lies
-/// (PF2719). Every crossing of the piece's atom with `p`'s boundary is a cut, so the piece
-/// crosses that boundary nowhere between its ends, and an end more than the resolution from
-/// it is on the side the whole piece is: a piece as short as a little over the resolution
+/// Where piece `rep` lies against the other region. If its midpoint lies in the boundary
+/// band, ask both ends by the same rule (PF2719). Every crossing of the piece's atom with
+/// the boundary is a cut, so the piece crosses it nowhere between its ends. An end proved
+/// clear is on the side the whole piece is. A piece as short as a little over the resolution
 /// (an edge crossing another `1.4e-7` from its end, at `1e-7`) has its middle on the
 /// boundary but an end clear inside. Ends proved on two sides, or neither proved clear,
 /// leave it on the boundary (undecided).
-fn by_ends(p: &Region, rep: &Sub, at: Place) -> Place {
+fn by_ends(read: &impl Fn(Point2) -> Result<Place, PlanarError>, rep: &Sub, at: Place) -> Place {
     if at != Place::Boundary {
         return at;
     }
-    let ends = [rep.from.at, rep.to.at].map(|e| p.classify(e).ok());
+    let ends = [rep.from.at, rep.to.at].map(|e| read(e).ok());
     match ends {
         [Some(x), Some(y)] if x != Place::Boundary && y != Place::Boundary && x != y => {
             Place::Boundary
@@ -3049,8 +3198,8 @@ pub(crate) fn ring(
     // One curve all the way round: a whole circle. With decided touches (profiles), also one
     // broken only where it meets another curve at one point; the region boolean keeps such a
     // loop to the runs below (one curve throughout: a degenerate arc, so undecided; several
-    // curves: a segment per curve), but where that point is one of an operand's pinches
-    // (`pinched`), where the operand's own circle met it.
+    // curves: a segment per curve), but where that point is a pinch (`pinched`): the circle
+    // meets another loop there.
     let one_break = |i: usize| {
         joined.iter().filter(|j| !**j).count() == 1
             && (touches == Touches::Decided
@@ -3239,15 +3388,35 @@ pub(crate) fn pinched_or_undecided(e: PlanarError) -> RegionBooleanError {
     }
 }
 
+/// What asks a step's caller to pay for so many units of work before it is done.
+pub(crate) type Pay<'a> = dyn FnMut(usize) -> Result<(), RegionBooleanError> + 'a;
+
+/// Takes `units` from `budget`, unless `stop` is set.
+///
+/// # Errors
+///
+/// [`RegionBooleanError::Stopped`] and [`RegionBooleanError::Exhausted`].
+pub(crate) fn paid(
+    units: usize,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(), RegionBooleanError> {
+    stop.check().map_err(|_| RegionBooleanError::Stopped)?;
+    budget
+        .charge(units as u64)
+        .map_err(RegionBooleanError::Exhausted)
+}
+
 /// The regions of the traced loops. `exact` puts back the curves a loop's flat pieces stand
 /// for (given its segments and the faces of the first operand on it), before any loop is
 /// made a region: chords at a sampled touch cross what the curve only touches.
 ///
 /// `pinched` are the vertices where the caller cut a traced loop passing a vertex twice into
-/// the loops it is made of ([`split_at_repeats`]): a hole there touches the outer loop, or
+/// the loops it is made of ([`split_at_repeats`]), or found two loops to pass one
+/// ([`shared_vertices`]): a hole there touches the outer loop, or
 /// another hole, at one point. Each such region is built by [`Region::with_pinches`], its
 /// loops' ends at the point made one vertex first (a circle through it seamed there); a hole
-/// is placed by a point of it clear of every pinch. Empty for every caller whose regions may
+/// is placed by the point of it farthest from its pinches ([`clear_probe`]). Empty for every caller whose regions may
 /// not pinch: they are built by [`Region::new`] as before.
 pub(crate) fn regions(
     loops: &[Vec<&Kept>],
@@ -3257,6 +3426,7 @@ pub(crate) fn regions(
     res: Resolution,
     exact: &ExactLoop<'_>,
     pinched: &[Point2],
+    pay: &mut Pay<'_>,
 ) -> Result<Vec<Built>, RegionBooleanError> {
     let undecided = || RegionBooleanError::Undecided;
     let zone = res.zone().mm();
@@ -3301,7 +3471,7 @@ pub(crate) fn regions(
         let p = if pinched.is_empty() {
             probe(h.segs.first().ok_or_else(undecided)?)
         } else {
-            clear_probe(&h.segs, pinched, zone).ok_or_else(undecided)?
+            clear_probe(&h.segs, pinched, zone, pay)?.ok_or_else(undecided)?
         };
         let mut best: Option<(usize, f64)> = None;
         for (i, pl) in placed.iter().enumerate() {
@@ -3421,12 +3591,58 @@ pub(crate) fn split_at_repeats(loops: Vec<Vec<&Kept>>) -> (Vec<Vec<&Kept>>, Vec<
     (out, at)
 }
 
-/// A point of a hole's flat loop `segs` (its segments' [`probe`]s, and a whole circle's
-/// point opposite its usual one) farther than `zone` from every pinch, to place the hole by:
-/// at a pinch the hole meets the loop it touches.
-fn clear_probe(segs: &[Segment], pinched: &[Point2], zone: f64) -> Option<Point2> {
-    let clear = |p: &Point2| pinched.iter().all(|&q| dist(*p, q) > zone);
-    segs.iter()
+/// The vertices two or more of `loops` pass, each once: `loops` as [`split_at_repeats`] leaves
+/// them, none of which passes a vertex twice.
+/// Each loop's pieces are paid for before they are read.
+fn shared_vertices(
+    loops: &[Vec<&Kept>],
+    pay: &mut Pay<'_>,
+) -> Result<Vec<Point2>, RegionBooleanError> {
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeMap::new();
+    for lp in loops {
+        pay(lp.len())?;
+        for k in lp {
+            if !seen.insert(k.from.id) {
+                shared.insert(k.from.id, k.from.at);
+            }
+        }
+    }
+    Ok(shared.into_values().collect())
+}
+
+/// The point of a hole's flat loop `segs` (its segments' [`probe`]s, and a whole circle's
+/// point opposite its usual one) farthest from every pinch of the hole, to place it by; none
+/// where that is within `zone` of one. At a pinch the hole meets the loop it touches, and where
+/// the two leave it side by side the hole stays within the zone of that loop for a while: a
+/// point that is only clear of the pinch itself can still lie there, on neither side. The
+/// segments, the pinches, and each segment against each pinch in the hole's box are paid for
+/// before they are read.
+fn clear_probe(
+    segs: &[Segment],
+    pinched: &[Point2],
+    zone: f64,
+    pay: &mut Pay<'_>,
+) -> Result<Option<Point2>, RegionBooleanError> {
+    pay(segs.len() + pinched.len())?;
+    let all = segs
+        .iter()
+        .filter_map(Segment::bounds)
+        .reduce(Extent2d::union)
+        .and_then(|b| b.expanded(zone));
+    let own: Vec<Point2> = pinched
+        .iter()
+        .copied()
+        .filter(|&p| all.is_none_or(|b| b.contains_point(p, 0.0)))
+        .collect();
+    pay(segs.len().saturating_mul(own.len()))?;
+    let clearance = |p: Point2| {
+        own.iter()
+            .map(|&q| dist(p, q))
+            .fold(f64::INFINITY, f64::min)
+    };
+    Ok(segs
+        .iter()
         .flat_map(|s| {
             let opposite = match *s {
                 Segment::Circle { centre, radius, .. } => {
@@ -3436,7 +3652,10 @@ fn clear_probe(segs: &[Segment], pinched: &[Point2], zone: f64) -> Option<Point2
             };
             core::iter::once(probe(s)).chain(opposite)
         })
-        .find(clear)
+        .map(|p| (clearance(p), p))
+        .filter(|&(far, _)| far > zone)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p)| p))
 }
 
 /// A pinched region's loops with their ends at each pinch made one vertex: a whole circle
@@ -3500,7 +3719,9 @@ pub(crate) type LoopTags = Vec<Vec<Vec<usize>>>;
 /// offset's moved loops at an event, [`Offset::past`](crate::Offset::past)): the pieces are
 /// cut where they meet, a stretch two pieces run along in opposite directions has material
 /// on neither side and is dropped, and the rest is traced into regions as [`boolean`]
-/// traces its answer, touches within the resolution decided ([`Touches::Decided`]). With
+/// traces its answer, touches within the resolution decided ([`Touches::Decided`]). A loop that
+/// passes a point twice (a hole that has just reached the side) is the loops it is made of,
+/// pinched there ([`Region::with_pinches`]). With
 /// each region, for each of its loops (the outer first, then the holes in the region's
 /// order) and each loop's segment, the tags of the pieces it lies on, least first.
 pub(crate) fn directed_regions(
@@ -3525,9 +3746,12 @@ pub(crate) fn directed_regions(
     )?;
     let kept = select(&arrangement, RegionOp::Union);
     let loops = trace(&kept, Touches::Decided, zone, &|_, _| None)?;
+    let (loops, pinched) = split_at_repeats(loops);
     let built = regions(
         &loops,
-        &single_exits(&kept),
+        &one_wall(&loops, single_exits(&kept), zone, budget, &mut || {
+            stop.check().map_err(|_| RegionBooleanError::Stopped)
+        })?,
         Unplaced::Refuse,
         Touches::Decided,
         res,
@@ -3535,7 +3759,8 @@ pub(crate) fn directed_regions(
             segs: segs.to_vec(),
             from: None,
         },
-        &[],
+        &pinched,
+        &mut |units| paid(units, budget, stop),
     )?;
     let mids: Vec<(Point2, &[usize])> = kept
         .iter()
@@ -3565,6 +3790,156 @@ pub(crate) fn directed_regions(
             (b.region, tags)
         })
         .collect())
+}
+
+/// How far from a centre arcs reach: the least and the greatest distance of their points from it,
+/// or beyond.
+#[derive(Clone, Copy)]
+struct Reach {
+    about: Point2,
+    least: f64,
+    most: f64,
+    /// The radius of the first arc's circle, how far its ends are off it, and how far any arc
+    /// after it can be.
+    head: (f64, f64),
+    out: f64,
+    /// Whether they are all of one circle, as written.
+    same: bool,
+}
+
+impl Reach {
+    /// The arc `k` alone, about its own centre; `None` for any other piece.
+    fn of(k: &Kept) -> Option<Self> {
+        let Geo::Arc { c, r, .. } = k.geo else {
+            return None;
+        };
+        let off = Self::off(k, c, r);
+        Some(Self {
+            about: c,
+            least: r - off,
+            most: r + off,
+            head: (r, off),
+            out: 0.0,
+            same: true,
+        })
+    }
+
+    /// How far the ends of `k` are off its own circle.
+    fn off(k: &Kept, c: Point2, r: f64) -> f64 {
+        let ends = [k.from.at, k.to.at].map(|p| (dist(c, p) - r).abs());
+        ends[0].max(ends[1])
+    }
+
+    /// With the arc `k` too: no point of it is further from its own circle than its ends, nor of
+    /// that circle from one of its radius about `about` than their centres are apart.
+    fn with(self, k: &Kept, head: Geo) -> Option<Self> {
+        let Geo::Arc { c, r, .. } = k.geo else {
+            return None;
+        };
+        let out = dist(self.about, c) + Self::off(k, c, r);
+        Some(Self {
+            least: self.least.min(r - out),
+            most: self.most.max(r + out),
+            out: self.out.max(out + (r - self.head.0).abs()),
+            same: self.same && k.geo == head,
+            ..self
+        })
+    }
+
+    /// Whether they all are within `fit` of the circle of radius `r` about the centre, the one
+    /// that is kept, and of the first arc's with what its own ends are off it counted too: the
+    /// walls below end where the arcs do, and are as far off their circles as the ends are.
+    ///
+    /// Arcs of one circle are held to `r` as well: it comes from the run's two ends, which can
+    /// both be off the circle one way and a vertex between them the other. The second part is
+    /// then nothing more: it adds up what the ends are off two circles, and here there is one,
+    /// which every end is within `fit` of, as `least` and `most` are as far to either side of it.
+    fn on(self, r: f64, fit: f64) -> bool {
+        let held = self.most - r <= fit && r - self.least <= fit;
+        held && (self.same || self.head.1 + self.out <= fit)
+    }
+}
+
+/// Those of the vertices `exits` where the arcs of a traced loop that meet can have one wall,
+/// as [`ring`] then joins them. The wall has the edges of every arc of its run, which must be
+/// within half the resolution of it, as an edge's exact form on its face is held to: so the
+/// whole run is held to the circle that is kept, and not each arc to the one before, whose
+/// small steps add up. That circle is about the first arc's centre, through the run's two ends (a
+/// segment's radius is the mean of theirs), or the loop's first arc's own where the loop is one
+/// circle, all of it or but for one vertex. Arcs that don't fit start a wall of their own.
+///
+/// A unit a piece, taken before any is read; `ask`, the stop, is asked before that and at each
+/// piece of each of the two passes.
+fn one_wall(
+    loops: &[Vec<&Kept>],
+    mut exits: BTreeSet<usize>,
+    zone: f64,
+    budget: &mut Budget,
+    ask: &mut impl FnMut() -> Result<(), RegionBooleanError>,
+) -> Result<BTreeSet<usize>, RegionBooleanError> {
+    let fit = 0.5 * zone;
+    ask()?;
+    let pieces: usize = loops.iter().map(Vec::len).sum();
+    budget
+        .charge(pieces as u64)
+        .map_err(RegionBooleanError::Exhausted)?;
+    for lp in loops {
+        // whether each piece goes on from the one before as one arc, the breaks, and the reach
+        // of the whole loop about its first arc's centre
+        let mut joined = Vec::with_capacity(lp.len());
+        let (mut breaks, mut first) = (0_usize, 0);
+        let mut whole = lp.first().and_then(|k| Reach::of(k));
+        let before = lp.iter().cycle().skip(lp.len().saturating_sub(1));
+        for (i, (k, prev)) in lp.iter().zip(before).enumerate() {
+            ask()?;
+            let on = matches!(k.geo, Geo::Arc { .. })
+                && exits.contains(&k.from.id)
+                && same_curve(
+                    prev.geo,
+                    k.geo,
+                    (prev.from.at, prev.to.at),
+                    (k.from.at, k.to.at),
+                    zone,
+                );
+            if !on {
+                if breaks == 0 {
+                    first = i;
+                }
+                breaks += 1;
+            }
+            joined.push(on);
+            whole = whole.and_then(|w| w.with(k, lp.first()?.geo));
+        }
+        let circle = breaks < 2;
+        if circle
+            && let (Some(w), Some(Geo::Arc { r, .. })) = (whole, lp.first().map(|k| k.geo))
+            && w.on(r, fit)
+        {
+            continue;
+        }
+        let mut run: Option<(Reach, &Kept)> = None;
+        let turns = lp.iter().zip(&joined).cycle().skip(first).take(lp.len());
+        for (i, (k, &on)) in turns.enumerate() {
+            ask()?;
+            let longer = run.and_then(|(reach, head)| {
+                let r = 0.5 * (dist(reach.about, head.from.at) + dist(reach.about, k.to.at));
+                let longer = reach.with(k, head.geo).filter(|w| w.on(r, fit))?;
+                Some((longer, head))
+            });
+            // a loop that is no one circle has two walls or more
+            let closes = circle && breaks < 2 && i + 1 == lp.len();
+            if on && longer.is_some() && !closes {
+                run = longer;
+                continue;
+            }
+            if on || (circle && i == 0) {
+                exits.remove(&k.from.id);
+                breaks += usize::from(on);
+            }
+            run = Reach::of(k).map(|reach| (reach, *k));
+        }
+    }
+    Ok(exits)
 }
 
 /// Whether `p` lies on `seg` within `zone`, between its ends.
@@ -3600,5 +3975,40 @@ fn holds(seg: &Segment, p: Point2, zone: f64) -> bool {
             atoms.iter().any(|a| lies_on(a, p, zone))
         }
         Segment::Cubic { .. } | Segment::Bezier(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PastError;
+    use crate::cell_grid::CellGridError;
+
+    /// Every cause has the kind written here, and the errors of this crate that hold one keep it.
+    /// The match names every cause, so a new one has to be placed.
+    #[test]
+    fn each_cause_of_a_region_boolean_has_its_kind_and_keeps_it_in_an_outer_error() {
+        use RegionBooleanError as Cause;
+        let expected = |e: Cause| match e {
+            Cause::Undecided | Cause::GeneralCurve | Cause::TouchAtResolution | Cause::Pinched => {
+                ErrorKind::Unsupported
+            }
+            Cause::Exhausted(_) => ErrorKind::Exhausted,
+            Cause::Stopped => ErrorKind::Cancelled,
+            Cause::Defect => ErrorKind::Defect,
+        };
+        for e in [
+            Cause::Undecided,
+            Cause::Exhausted(Exhausted { limit: 3 }),
+            Cause::Stopped,
+            Cause::Defect,
+            Cause::GeneralCurve,
+            Cause::TouchAtResolution,
+            Cause::Pinched,
+        ] {
+            assert_eq!(e.kind(), expected(e), "{e:?}");
+            assert_eq!(CellGridError::Boolean(e).kind(), expected(e), "{e:?}");
+            assert_eq!(PastError::Arrangement(e).kind(), expected(e), "{e:?}");
+        }
     }
 }

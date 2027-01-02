@@ -152,7 +152,12 @@ const KNOWN: [(&str, &str); 0] = [];
 /// capsule) meet the arc's figure; the rest (the split disc, the rims through a ball's
 /// poles, the cylinder meeting a ball, the narrow ball slice) carry no truth in this suite
 /// and are listed so the list names every call the law moves.
-const DIFFERS: [(&str, &str); 61] = [
+const DIFFERS: [(&str, &str); 62] = [
+    // the chamfer 0.739 on both faces all round the rim (row PF12090): its truth is in [`TRUTHS`]
+    (
+        "38749-chamfer-round-a-slanted-hole-rim#6",
+        "bug:equal-chamfer-distance-held-at-one-station",
+    ),
     // both rounds keep their far edges (Brett D123): its truth is in [`TRUTHS`]
     (
         "12342-round-wall-and-ledge-edges-r5-refused#0",
@@ -577,9 +582,9 @@ const DIFFERS: [(&str, &str); 61] = [
 ///   rows): the solid's own prism, uprights and straight lengths, and at each such corner the
 ///   corner's ball rolled on along the crease of the larger rounds
 ///   (`scx_testkit::tight_corner::holds`), which slices of the space the ball leaves agree with to
-///   2e-8. The pin's patch there is no ball's (bug:pin-tight-corner-not-a-ball). With the pin
+///   2e-8. The pin's patch there was no ball's until its #42251 (repin c44). With that
 ///   patch's closed form `R ((R^2 - r^2) tan(t / 2) + r^2 t / 2) / 3` at a turn `t` in its place each
-///   sum gives the pin's recorded volume to 3e-11 mm3, so nothing else of the shape differs. They are
+///   sum gives the volume the pin had before to 3e-11 mm3, so nothing else of the shape differs. They are
 ///   the wedges, the pocket and the notched prism of
 ///   `same_convexity_valence3_unequal_radii_exact_corners`, the #17346 block and pockets, #11429's
 ///   prism and #15487's plates (whose `expected` volumes are the pin patch's).
@@ -641,9 +646,24 @@ const DIFFERS: [(&str, &str); 61] = [
 /// slope each of the four rounds takes `2 - sqrt(4 - (2 - s)^2)` of the thickness; over the line at that
 /// distance from the middle (or from the strip, for `s` under 0.0062) to the side, that leaves 37105.114462.
 ///
+/// `38749-chamfer-round-a-slanted-hole-rim` #6 (row `PF12090`): the hole of 2.011 about `(4.314, 20.029)`, its rim
+/// on the plane `z = x + 9.07` chamfered 0.739 under the top `z = 15`. The part before it is 19552.585683053.
+/// The chamfer stands 0.739 along the plane square to the rim, and 0.739 of arc along the wall's section
+/// in the plane square to the rim (D59), at every station; what lies over its chords and under both faces is
+/// 3.429976525 by midpoint sums of 3200 x 800 and 6400 x 1600 steps, 2e-7 apart. The case's own
+/// figure pairs the feet by one ball that touches both faces, 0.739 only in the ball's own tangent planes: the
+/// same sum over its feet gives the case's 3.685437, 7.4% more. scx is 2.3e-6 over the truth.
+///
 /// `core3433-fillet-four-box-edges-full-round-on-a-loft-top-r35` holds no truth here: its calls
 /// are [`AMBIGUOUS`].
-const TRUTHS: [(&str, usize, f64, f64); 141] = [
+const TRUTHS: [(&str, usize, f64, f64); 142] = [
+    // the hole's rim chamfered past the slanted face's edge, D59 at every station (row PF12090)
+    (
+        "38749-chamfer-round-a-slanted-hole-rim",
+        6,
+        19_549.155_706_6,
+        1e-9,
+    ),
     // the cases' own closed forms, exact: they name no tolerance and the pin refuses both calls,
     // so 1e-3 was all that judged them
     (
@@ -1480,6 +1500,13 @@ const PROVED_VOLUMES: &[(&str, usize, f64)] = &[
     ("pt-9f5de007e06e2541", 0, 200.802_625),
     ("pt-3af10bc29d5fecdf", 0, 206.351_087),
     ("pt-4637a29d1934c95a", 0, 200.964_015),
+    // Exact, not Prove's: the pin test a_crease_round_too_large_for_a_narrow_strip_is_refused_with_few_polls,
+    // a plate 20 x 40 x 2.4 with corners of 2 whose top crease is rounded 0.5 past a strip 0.4 high
+    // (scx-blend's crease_strip_fit.rs has it on exact faces). The ball rolls on the top and the sides, so
+    // at z over 1.9 the outline is the plate's, 0.5 - sqrt(0.25 - (z - 1.9)^2) further in: its area
+    // integrated over z, and less fifteen holes of radius 1. The pin refuses both as too large
+    ("pt-31897917449c8f18", 0, 1_905.543_098),
+    ("pt-7250ec28dbb27d98", 0, 1_792.445_763),
 ];
 
 /// Named open sheets whose area is compared with the one recorded under Prove, in the place of the
@@ -3188,7 +3215,8 @@ fn pin_tests_fillets_progress() {
 /// bit the same run after run in one process, and the same on one worker as on several running
 /// it at once. (First asked of `pt-2ed1184276428415`, whose stall text moved between two bless
 /// runs by a code change, PF2346's settled creeping leg, not a varying march; since row PF7410
-/// that one is refused too large, at the pin's own fit.)
+/// that one is refused too large, at the pin's own fit. Since #4037 this one is too, as the pin
+/// refuses it: its march still stalls, sooner, and the refusal names the size that fits.)
 #[test]
 fn a_stalled_march_lands_the_same_every_run_and_on_any_worker_count() {
     let cs = calls_in(&pt_corpus(), |n| n == "pt-13a20d764d5c5b14");
@@ -3198,7 +3226,7 @@ fn a_stalled_march_lands_the_same_every_run_and_on_any_worker_count() {
     for c in &cs {
         let first = guarded(|| scx_run(c));
         assert!(
-            matches!(first, Land::Unsupported(_)) && first.why().contains("trace_stalled"),
+            matches!(first, Land::Refused(_)) && first.why().contains("blend_too_large"),
             "{}#{} lands {} {}",
             c.case,
             c.index,
@@ -3231,6 +3259,46 @@ fn a_stalled_march_lands_the_same_every_run_and_on_any_worker_count() {
                 c.case, c.index
             );
         }
+    }
+}
+
+/// A march stalls where its ball has no place left (#2399): there the plane of the section touches
+/// the curve of the ball's centres, and the feet move without bound toward that place. Steps read
+/// over the knot's one span crept to a stall about 4e-5 before it, 1.1e-3 mm, where the ball has a
+/// place on either side.
+/// - `pt-13a20d764d5c5b14`: a ball of 2 rolls up a plane that falls by 3.8 over 32 and inside a
+///   cylinder of 3 whose axis is at z = 4. Its centre stands 2 over the plane and 1 off the axis,
+///   so it is highest 1 over the axis. The ball turns back there, at 0.2069 of the edge, and since
+///   #4037 the look ahead says so before the march stalls: the round is refused as too large.
+/// - `pt-2ed1184276428415`: a ball of 4 rolls inside a cylinder of 5 along an ellipse of half axes
+///   `a = 35.92648267163861` and 5, on a plane whose normal's z is 0.1391731009600654. Its centres
+///   are an ellipse of a fifth the size, 28.46 further along the long axis: with `s` its
+///   parameter, `tan s tan t = -(5 / a)^2` and the centre at `s` lies in the section at `t`. The
+///   parameter is that pair's, solved outside scx by bisection.
+#[test]
+fn a_stalled_march_gets_to_where_its_ball_has_no_place_left() {
+    for c in &calls_in(&pt_corpus(), |n| n == "pt-13a20d764d5c5b14") {
+        let land = guarded(|| scx_run(c));
+        assert!(
+            matches!(land, Land::Refused(_)) && land.why().contains("blend_too_large"),
+            "{}: {} {}",
+            c.case,
+            land.category(),
+            land.why()
+        );
+    }
+    let (case, last, within) = ("pt-2ed1184276428415", -0.922_424_108_934_942, 1e-7);
+    for c in &calls_in(&pt_corpus(), |n| n == case) {
+        let land = guarded(|| scx_run(c));
+        let why = land.why();
+        let t = why
+            .split_once("stalls at t = ")
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .and_then(|(t, _)| t.parse::<f64>().ok());
+        assert!(
+            t.is_some_and(|t| (t - last).abs() < within),
+            "{case}: the last place is at {last}: {why}"
+        );
     }
 }
 

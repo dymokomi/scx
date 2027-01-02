@@ -17,6 +17,7 @@ use scx_brep::{
     TransformError, UseGeom, Vertex, VertexId, VertexRecord, carry,
 };
 use scx_curve::{Curve, Curve2, Line2};
+use scx_num::budget::Stop;
 use scx_num::cert::{Basis, Cert, Claim, Method, Owed, Reads, Recorded};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
@@ -777,6 +778,27 @@ fn a_map_not_regular_or_not_finite_is_refused() {
     assert_eq!(d.transform(&flat, &doc()), Err(TransformError::MapSingular));
     assert_eq!(d.transform(&nan, &doc()), Err(TransformError::MapNotFinite));
     assert_eq!(TransformError::MapSingular.kind(), ErrorKind::Refused);
+    assert!(d.finish(&doc()).unwrap().1.is_empty());
+}
+
+/// A stop that is set ends the move and leaves the draft as it was; one that is not changes nothing.
+#[test]
+fn a_stopped_move_leaves_the_draft_as_it_was() {
+    let b = body(Kind::Cylinder, 4, 2);
+    let by = Affine::translation(Vec3::new(3.0, -2.0, 5.0));
+    let stop = Stop::new();
+    let (mut plain, mut asked) = (b.edit(), b.edit());
+    plain.transform(&by, &doc()).unwrap();
+    asked.transform_until(&by, &doc(), &stop).unwrap();
+    let points = |b: &Brep| b.vertices().map(Vertex::point).collect::<Vec<_>>();
+    let asked = asked.finish(&doc()).unwrap().0;
+    assert_eq!(points(&plain.finish(&doc()).unwrap().0), points(&asked));
+
+    stop.set();
+    let mut d = b.edit();
+    let why = d.transform_until(&by, &doc(), &stop).unwrap_err();
+    assert_eq!(why, TransformError::Stopped);
+    assert_eq!(why.kind(), ErrorKind::Cancelled);
     assert!(d.finish(&doc()).unwrap().1.is_empty());
 }
 
@@ -1637,6 +1659,131 @@ fn a_cylinder_s_wall_and_rims_scale_together() {
             sizes(&moved(&b, &a).0).iter().all(|&r| r == 3.7),
             "turn {i}"
         );
+    }
+}
+
+/// The gap of a use's lift from its edge's curve at nine points, as `finish` reads it.
+fn use_gap(s: &Surface, on: &Curve2, c: &Curve, over: &Extent1d) -> f64 {
+    (0..=8)
+        .map(|i| over.min() + f64::from(i) / 8.0 * (over.max() - over.min()))
+        .map(|t| (s.point(on.point(t)) - c.point(t)).length())
+        .fold(0.0, f64::max)
+}
+
+/// A flat sheet whose pcurves stand off its edges by `off` in the plane. Each use records its gap
+/// times `on_use`, each edge that gap times `on_edge`, or nothing.
+fn loose_sheet(off: [f64; 2], on_use: Option<f64>, on_edge: Option<f64>) -> Brep {
+    let b = body(Kind::QuadSheet, 1, 1);
+    let mut draft = b.edit();
+    let mut gaps = Vec::new();
+    let states = |mm: f64| Arc::new(Recorded::measured(Length::from_mm(mm)).unwrap());
+    for f in b.faces() {
+        let record = draft.face_mut(f.id()).unwrap();
+        for u in record.loops.iter_mut().flat_map(|l| &mut l.uses) {
+            let EdgeShape::Curve { curve: c, .. } = b.edge(u.edge).unwrap().shape() else {
+                panic!("a sheet's edge without a curve");
+            };
+            let UseGeom::Pcurve { curve, interval } = &mut u.geom else {
+                panic!("a sheet's use without a pcurve");
+            };
+            let Curve2::Line(l) = &*curve else {
+                panic!("a sheet's use that is no line");
+            };
+            let at = l.origin() + scx_num::vector2d::Vec2::new(off[0], off[1]);
+            *curve = Curve2::Line(Line2::new(at, l.direction()).unwrap());
+            let gap = use_gap(f.surface(), curve, c, interval);
+            u.bound = on_use.map(|k| states(k * gap));
+            gaps.push((u.edge, gap));
+        }
+    }
+    for (e, gap) in gaps {
+        draft.edge_mut(e).unwrap().accuracy = on_edge.map(|k| states(k * gap));
+    }
+    draft.finish(&doc()).unwrap().0
+}
+
+/// Row PF12855: a use whose gap is its whole record, as where a hole just touches a side face.
+/// Scaled, turned, mirrored and moved far out, the image's gap is within the image's record, so the
+/// body is taken. Each record is the image of its own source's length: it grows by the images'
+/// rounding alone, also one below the resolution, and an edge's that is not its use's.
+#[test]
+fn a_gap_as_wide_as_its_record_is_within_the_images() {
+    let far = Affine::translation(Vec3::new(1.0e4, 0.0, -3.0e3));
+    let zone = doc().resolution().zone().mm();
+    let mut grew = 0;
+    for off in [[0.8e-5, 0.7e-5], [1.9e-6, 0.7e-6]] {
+        for on_edge in [None, Some(0.4), Some(1.0), Some(3.0)] {
+            let b = loose_sheet(off, Some(1.0), on_edge);
+            for place in [Affine::IDENTITY, rigid(), mirror(), far] {
+                for k in [0.037, 0.75, 1.0, 1.1, 1.2, 1.7, 2.0, 3.0, 7.3, 25.4, 304.8] {
+                    let what = format!("{off:?} {on_edge:?} by {k}");
+                    let m = moved(&b, &(place * scale(k))).0;
+                    let uses = |b: &Brep| -> Vec<(Option<f64>, Option<f64>)> {
+                        let mm = |r: Option<&Recorded>| r.map(|r| r.acc.length().mm());
+                        let all = b.faces().flat_map(|f| f.uses().collect::<Vec<_>>());
+                        all.map(|u| (mm(u.bound()), mm(u.edge().accuracy())))
+                            .collect()
+                    };
+                    let (had, got) = (uses(&b), uses(&m));
+                    let f = m.faces().next().unwrap();
+                    for ((u, had), got) in f.uses().zip(had).zip(got) {
+                        let (
+                            UseGeom::Pcurve { curve, interval },
+                            EdgeShape::Curve { curve: c, .. },
+                        ) = (u.geom(), u.edge().shape())
+                        else {
+                            panic!("a sheet's use without a pcurve");
+                        };
+                        let gap = use_gap(f.surface(), curve, c, interval);
+                        let (of, is) = (had.0.unwrap(), got.0.unwrap());
+                        assert!(gap <= is.max(zone), "{what}: {gap:e} for {is:e}");
+                        assert!(is >= k * of * (1.0 - 1e-15), "{what}: {is:e} of {of:e}");
+                        assert!(is <= k * of + 1e-8, "{what}: {is:e} of {of:e}");
+                        grew += usize::from(gap > k * of);
+                        match (had.1, got.1) {
+                            // no record: the resolution's image, where that is wider
+                            (None, None) => assert!(k <= 1.0 + 1e-12, "{what}"),
+                            (None, Some(is)) => {
+                                assert!((is - k * zone).abs() <= 1e-8, "{what}: {is:e}");
+                            }
+                            (Some(of), Some(is)) if on_edge == Some(1.0) => {
+                                assert!((is - k * of).abs() <= 1e-8, "{what}: {is:e} of {of:e}");
+                            }
+                            // a use's gap that is not the edge's length says nothing of the edge
+                            (Some(of), Some(is)) => {
+                                let off = (is - k * of).abs();
+                                assert!(off <= 1e-14 * k * of, "{what}: {is:e} of {of:e}");
+                            }
+                            (Some(_), None) => panic!("{what}: an edge's record dropped"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        grew > 0,
+        "no image's gap passed the record scaled: the test reaches nothing"
+    );
+}
+
+/// A record that states less than the gap is not made good by a map. Within the resolution `finish`
+/// takes the body all the same. Scaled up past it the gap is refused, whatever the edges record.
+#[test]
+fn a_record_short_of_its_gap_is_refused_where_the_map_takes_it_past_the_resolution() {
+    for on_edge in [None, Some(0.6), Some(1.0), Some(3.0)] {
+        let b = loose_sheet([1.9e-6, 0.7e-6], Some(0.6), on_edge);
+        moved(&b, &scale(2.0));
+        for k in [7.3, 25.4] {
+            let mut draft = b.edit();
+            draft.transform(&scale(k), &doc()).unwrap();
+            let e = draft.finish(&doc()).unwrap_err();
+            let cause = format!("{:?}", e.cause);
+            assert!(
+                cause.contains("PcurveOffEdge"),
+                "{on_edge:?} by {k}: {cause}"
+            );
+        }
     }
 }
 

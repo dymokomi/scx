@@ -138,7 +138,7 @@ pub enum TraceError {
     /// The rolling ball of constant radius `radius` folds over itself along the edge: at a
     /// station of the pin's scan (`ball_is_regular`, row `PF1292`) a point of its section is
     /// not progressive, `|c'|^2 - (p - c) . c'' <= 0`, so its touch circles move back and the
-    /// balls' envelope folds on itself. `fits` is the largest radius regular along the edge
+    /// balls' envelope folds on itself. `fits` is a suggested smaller size, sampled along the edge
     /// (`None`: no smaller ball is regular there either, or the blend was built at it and
     /// refused, `insert::blend_with`, the pin's #27797, row `PF3343`). Sampling, a round that
     /// folds inside itself alone is cut along its crease instead ([`Owed::BallsCover`], row
@@ -150,7 +150,7 @@ pub enum TraceError {
         edge: EdgeId,
         /// The ball's radius, millimetres.
         radius: f64,
-        /// The largest radius that is regular along the edge, millimetres.
+        /// A suggested smaller size, millimetres; not shown to be the largest that rolls.
         fits: Option<f64>,
     },
     /// A ball as wide as face `face` (a cylinder or torus of the ball's radius, the ball inside
@@ -584,6 +584,17 @@ impl TraceError {
         | Self::Support { edge, .. } = &mut refused
         {
             *edge = to(*edge);
+        }
+        if let Self::Grazing { boundary, .. }
+        | Self::Undecided { boundary, .. }
+        | Self::RollOn { boundary, .. }
+        | Self::CreaseOnClosed { boundary, .. }
+        | Self::ContinuesTangentially { boundary, .. } = &mut refused
+        {
+            *boundary = to(*boundary);
+        }
+        if let Self::ContinuesTangentially { next, .. } = &mut refused {
+            *next = to(*next);
         }
         refused
     }
@@ -1228,6 +1239,25 @@ impl PlanError {
 }
 
 impl PlanError {
+    /// This refusal with the ask it names read by `given`.
+    pub(crate) fn ask_as(&mut self, given: impl FnOnce(usize) -> usize) {
+        match self {
+            Self::NoEdges { ask } | Self::SweptNotRound { ask } | Self::Trace { ask, .. } => {
+                *ask = given(*ask);
+            }
+            Self::EndChoice { .. }
+            | Self::Twice { .. }
+            | Self::NoVertex { .. }
+            | Self::NoBend { .. }
+            | Self::HoldUndecided { .. }
+            | Self::Read { .. }
+            | Self::IntoThePart { .. }
+            | Self::Exhausted(_)
+            | Self::Stopped
+            | Self::Foot(_) => {}
+        }
+    }
+
     /// The same refusal with the asked edge it names as `to` gives it: the edge of a body made for
     /// the blend as the picked edge it is a piece of.
     #[must_use]
@@ -1250,6 +1280,7 @@ impl PlanError {
         if let Self::Twice { edge, .. }
         | Self::NoBend { edge, .. }
         | Self::EndChoice { edge, .. }
+        | Self::HoldUndecided { edge, .. }
         | Self::IntoThePart { edge, .. } = &mut refused
         {
             *edge = to(*edge);

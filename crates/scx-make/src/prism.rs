@@ -25,13 +25,11 @@ use scx_num::cert::Basis;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::Frame;
 use scx_num::units::Resolution;
-use scx_planar::{
-    Place, PlanarError, Region, RegionBooleanError, RegionOp, Segment, boolean_chorded,
-};
+use scx_planar::{Place, PlanarError, Region, RegionOp, Segment, boolean_chorded};
 
 use crate::Made;
 use crate::assembly::Assembly;
-use crate::error::{Defect, MakeError, Refusal, Unsupported};
+use crate::error::{MakeError, Refusal, Unsupported, region_union};
 use crate::extrude::{ExtrudeFaces, Place as Placement, Span, extrude_into};
 
 /// The faces of a prism, by region.
@@ -56,8 +54,9 @@ pub struct PrismFaces {
 /// - [`Refusal::NoRegions`] for none.
 /// - Those of [`extrude`](crate::extrude) for any region and the span.
 /// - [`Unsupported::RegionsTouch`] when pieces of the regions united touch;
-///   [`Unsupported::RegionUnion`] when the union is undecided, [`Defect::RegionUnion`]
-///   when its pieces do not close, and [`MakeError::Stopped`].
+///   [`Unsupported::RegionUnion`] when the union is undecided or the budget runs out in it,
+///   [`Defect::RegionUnion`](crate::Defect::RegionUnion) when its pieces do not close, and
+///   [`MakeError::Stopped`].
 /// - A [`Defect`](crate::Defect) when the body does not finish, or [`MakeError::Full`].
 pub fn prism(
     regions: &[Region],
@@ -79,6 +78,7 @@ pub fn prism(
     } else {
         (end, start)
     };
+    crate::stands_at(&united.pieces, frame, [lo, hi], cx)?;
     let place = Placement::of(frame);
     let mut asm = Assembly::new(doc)?;
     let mut solids = Vec::with_capacity(regions.len());
@@ -134,11 +134,7 @@ fn united(
     let all: Vec<&Region> = regions.iter().collect();
     let mut budget = cx.budget();
     let pieces = boolean_chorded(&all, &[], RegionOp::Union, resolution, &mut budget, cx.stop)
-        .map_err(|e| match e {
-            RegionBooleanError::Stopped => MakeError::Stopped(scx_num::budget::Stopped),
-            RegionBooleanError::Defect => MakeError::Defect(Defect::RegionUnion),
-            other => MakeError::Unsupported(Unsupported::RegionUnion(other)),
-        })?;
+        .map_err(region_union)?;
     let basis = pieces.iter().find_map(|p| p.basis);
     // A region bounds the piece it lies in where some of its boundary is the piece's
     // ([`scx_planar::RegionPiece::left`]); one lying wholly in another's material bounds
@@ -276,6 +272,10 @@ fn meet(a: &Region, b: &Region) -> Result<bool, MakeError> {
         .map(segments)
         .collect();
     match Region::new(segments(a.outer()), holes, a.resolution()) {
+        // held apart by the rounding of their numbers alone, which no body of the two is asked about
+        Ok(both) if both.told_by_rounding() > a.told_by_rounding() + b.told_by_rounding() => {
+            return Ok(true);
+        }
         Err(PlanarError::Crossing { .. } | PlanarError::Touching { .. }) => return Ok(true),
         Err(PlanarError::HoleOutside { .. } | PlanarError::HoleInHole { .. }) | Ok(_) => {}
         Err(e) => return Err(MakeError::Unsupported(Unsupported::Profile(e))),

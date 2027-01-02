@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use scx_base::union_find;
 use scx_num::error::ErrorKind;
 
 use crate::changes::Changes;
@@ -308,7 +309,7 @@ impl Brep {
             }
         }
         // The space sides joined across their edges into shells, one region each.
-        let mut sets = UnionFind::new(space_sides.len());
+        let mut parent: Vec<usize> = (0..space_sides.len()).collect();
         let mut at_edge: BTreeMap<(EdgeId, RegionId), usize> = BTreeMap::new();
         for (i, &(f, _, n)) in space_sides.iter().enumerate() {
             let Some(rec) = self.tables().faces.get(f) else {
@@ -316,17 +317,14 @@ impl Brep {
             };
             for u in rec.loops.iter().flat_map(|l| &l.uses) {
                 match at_edge.get(&(u.edge, n)) {
-                    Some(&j) => sets.union(i, j),
+                    Some(&j) => union_find::join(&mut parent, i, j),
                     None => {
                         at_edge.insert((u.edge, n), i);
                     }
                 }
             }
         }
-        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for i in 0..space_sides.len() {
-            groups.entry(sets.find(i)).or_default().push(i);
-        }
+        let groups = union_find::groups(&mut parent, (0..space_sides.len()).map(|i| (i, i)));
         // Each group's shell: the old one where it is the group's alone and whole, else a new
         // one. Every other shell of a space or removed region goes.
         let old_side = |f: FaceId, side: FaceSide| self.tables().faces.get(f).map(|r| r.side(side));
@@ -337,7 +335,7 @@ impl Brep {
             }
         }
         let mut reused: BTreeSet<ShellId> = BTreeSet::new();
-        for members in groups.values() {
+        for members in &groups {
             let Some(&(_, _, n)) = members.first().and_then(|&i| space_sides.get(i)) else {
                 continue;
             };
@@ -422,6 +420,79 @@ impl Brep {
             }
         }
         d.finish(doc).map_err(PartError::Unfinished)
+    }
+
+    /// Two parts of this body ([`Brep::part`]) that are worked on apart and joined again, each
+    /// feature the body left out ([`Brep::removed`]) on one of them alone. A part carries the whole
+    /// list, and a join adds its operands' lists, so each would come back twice. A feature stays
+    /// with the part that still names its contact ([`Brep::removed_on`]), so a later union that
+    /// fills the contact can tell, and with the first where the second names none, or both do.
+    /// Where only the second names any, it takes the whole list. Each part's list keeps the order
+    /// of the body's.
+    ///
+    /// Both parts must still carry this body's list, whole and in its order, as [`Brep::part`]
+    /// makes them: a feature is told by its place in the list. A part that was worked on since,
+    /// or whose list was shortened, is not to be given.
+    ///
+    /// `pay` is asked for each piece of work before it is done, and its error ends the call:
+    /// each part's contacts, read once; the list; and for each part whose list is shortened its
+    /// contacts, their edges and the body's slots, which the edit walks. Nothing is asked where the
+    /// body left nothing out. An edit that does not finish ([`Unfinished`]) is told as `unfinished`
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// Those of `pay` and `unfinished`.
+    pub fn removed_once<E>(
+        &self,
+        parts: [Self; 2],
+        doc: &Document,
+        pay: &mut impl FnMut(usize) -> Result<(), E>,
+        unfinished: impl Fn(Box<Unfinished>) -> E,
+    ) -> Result<[Self; 2], E> {
+        let count = self.removed().len();
+        if count == 0 {
+            return Ok(parts);
+        }
+        debug_assert!(
+            parts.iter().all(|p| p.removed().len() == count),
+            "a part's list is the body's"
+        );
+        let mut named = [vec![false; count], vec![false; count]];
+        for (part, named) in parts.iter().zip(&mut named) {
+            let along = part.tables().along();
+            pay(along.len())?;
+            for x in along {
+                if let Some(n) = named.get_mut(x.feature) {
+                    *n = true;
+                }
+            }
+        }
+        pay(count)?;
+        let [on_first, on_second] = &named;
+        let whole = !on_first.contains(&true) && on_second.contains(&true);
+        let second: Vec<bool> = (on_first.iter().zip(on_second))
+            .map(|(&a, &b)| whole || (b && !a))
+            .collect();
+        let mut kept = |part: Self, seconds: bool| {
+            let keep = |i: usize| second.get(i).is_some_and(|&s| s == seconds);
+            if second.iter().all(|&s| s == seconds) {
+                return Ok(part);
+            }
+            let along = part.tables().along();
+            pay(count + along.len())?;
+            pay(along.iter().map(|x| x.edges.len()).sum())?;
+            pay(part.region_slots()
+                + part.shell_slots()
+                + part.face_slots()
+                + part.edge_slots()
+                + part.vertex_slots())?;
+            let mut d = part.edit();
+            d.retain_removed(keep);
+            d.finish(doc).map(|(b, _)| b).map_err(&unfinished)
+        };
+        let [a, b] = parts;
+        Ok([kept(a, false)?, kept(b, true)?])
     }
 }
 
@@ -575,23 +646,6 @@ impl Nesting {
             Some((region, _)) => Err(PartError::Uncontained { region }),
             None => Ok(fate),
         }
-    }
-}
-
-/// Disjoint sets over `0..n`.
-struct UnionFind(Vec<usize>);
-
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self((0..n).collect())
-    }
-
-    fn find(&mut self, i: usize) -> usize {
-        scx_base::union_find::root(&mut self.0, i)
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        scx_base::union_find::join(&mut self.0, a, b);
     }
 }
 

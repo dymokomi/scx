@@ -25,14 +25,15 @@ use scx_check::{CheckError, Finding, Findings, Scope, Undecided, check, check_si
 use scx_curve::{CurveError, ShapeTest};
 use scx_num::budget::{Budget, Exhausted};
 use scx_num::cert::{Owed, Proofs};
+use scx_num::frame::Frame;
 use scx_num::units::Resolution;
 use scx_num::vector3d::Point3;
-use scx_planar::{PlanarError, Region, Segment};
+use scx_planar::{PlanarError, Segment};
 use scx_surface::Flaw;
 
 use super::NetRefusal;
 use crate::error::LocalError;
-use crate::loops::{draft_region_loops, loops_apart, plane_region_spans};
+use crate::loops::{draft_region_loops, face_region, loops_apart, plane_frame, plane_region_spans};
 use crate::replace::LOOP_BOX_PAD;
 
 /// Refuses a vertex of `shifted` (each with its new place) that comes within `tol` of a
@@ -60,14 +61,19 @@ pub(super) fn vertices_apart(
     Ok(())
 }
 
-/// Whether plane loops `loops` (outer first) bound a region: `None` where that is not read.
-fn bound_region(loops: Option<Vec<Vec<Segment>>>, res: Resolution) -> Option<bool> {
+/// Whether the loops `loops` (outer first) of a face in the plane of `frame` bound a region: `None` where that is not
+/// read.
+fn bound_region(
+    frame: Option<&Frame>,
+    loops: Option<Vec<Vec<Segment>>>,
+    res: Resolution,
+) -> Option<bool> {
     let mut loops = loops.filter(|l| !l.is_empty())?;
     if loops_apart(&loops, LOOP_BOX_PAD * res.zone().mm()) {
         return Some(true);
     }
     let outer = loops.remove(0);
-    match Region::new(outer, loops, res) {
+    match face_region(frame?, outer, loops, res) {
         Ok(_) => Some(true),
         Err(
             PlanarError::Crossing { .. }
@@ -92,10 +98,14 @@ pub(super) fn loops_hold(
 ) -> Result<(), LocalError> {
     let res = body.resolution();
     for &face in faces {
-        if bound_region(draft.face(face).and_then(draft_region_loops), res) != Some(false) {
+        let now = draft.face(face);
+        let frame = now.and_then(plane_frame);
+        if bound_region(frame, now.and_then(draft_region_loops), res) != Some(false) {
             continue;
         }
-        match bound_region(body.face(face).and_then(plane_region_spans), res) {
+        let was = body.face(face);
+        let frame = was.and_then(plane_frame);
+        match bound_region(frame, was.and_then(plane_region_spans), res) {
             Some(true) => return Err(NetRefusal::LoopsCross { face }.into()),
             Some(false) => {}
             None => cx.scratch.owe(Owed::EditPairs, None),
@@ -222,7 +232,9 @@ fn settled_before(body: &Brep, before: &Findings, f: &Finding) -> bool {
 ///
 /// The body stands, owing [`Owed::EditPairs`], where a question about a face of the edit is not
 /// settled, and where the result has a fault that the check of the body before does not settle
-/// it was free of ([`settled_before`]). Either check cut short by the budget ends the edit as
+/// it was free of ([`settled_before`]). A pair that `body`'s own check left undecided, both of it as it was, is not
+/// asked again: that debt belongs to the feature that made the pair and stays noted on the body, and
+/// [`Scope::Full`] lists the pair. Either check cut short by the budget ends the edit as
 /// out of work, before any fault is named. The work is charged to `budget`, the edit's.
 // perf: a proving check of the result for each net edit of a solid (PF5257, PF6870), as the pin
 // runs two, of the body and of its result; the body's own only where the result has a fault.
@@ -236,7 +248,7 @@ pub(super) fn stays_solid(
         return Ok(());
     }
     let found = asked(budget, cx, |cx| {
-        check_since(made, body, &[], cx, Scope::Feature)
+        check_since(made, body, None, &[], cx, Scope::Feature)
     })?;
     let mut faults = found.list.iter().filter(|f| !is_kink(f)).peekable();
     let mut open = false;

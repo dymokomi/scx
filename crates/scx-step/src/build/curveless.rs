@@ -169,13 +169,16 @@ impl Reading<'_> {
         let around = hull.finish();
         let mut surfaces = Vec::with_capacity(2);
         for (face, surface) in [(*fa, *sa), (*fb, *sb)] {
-            let (trimmed, loss) = geom::refined::on_face(ex, &mut self.reader, face, surface, rec)?;
-            let rounding = geom::refined::rounding(loss);
+            let (trimmed, given) = self
+                .locals
+                .on_face(ex, &mut self.reader, face, surface, rec)?;
+            let rounding = given.moved;
             let rec = &mut geom::refined::remaining(rec, rounding);
             let (read, _) = geom::untrimmed(&trimmed);
             let reach_box = geom::reaches(read).then_some(around).flatten();
-            let (surf, deviation) = geom::cornered(read, rec, &[ps, pe], reach_box.as_ref())
-                .map_err(|n| made(surface, n))?;
+            let (surf, deviation) =
+                geom::cornered_by(read, rec, &[ps, pe], reach_box.as_ref(), self.replicas())
+                    .map_err(|n| made(surface, n))?;
             let foot = |p: Point3, rec: &mut geom::Recognize<'_>| {
                 surf.invert(p, None, None, rec.budget, rec.stop)
                     .map(Inversion::into_foot)

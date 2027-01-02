@@ -23,6 +23,7 @@ use scx_brep::{Brep, Document, UseGeom};
 use scx_curve::{Circle, Circle2, Curve, Curve2, Line, Line2};
 use scx_num::Length;
 use scx_num::budget::{Budget, Stop};
+use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Frame2, Sense};
@@ -38,8 +39,8 @@ use scx_record::{
 };
 use scx_surface::blend::{
     ArcLengthMap, Blend, BlendNet, ExactRound, Fullness, LAW_RUN_ON, Law, LawRound, LeadIn,
-    Measure, NetError, NetFit, NetParts, PartsCause, Rho, RolledOff, SeamVertex, Section, Side,
-    Size, SmoothOrder, SpanClaim, SpanProof, StationCache, Support, Undecided,
+    Measure, NetError, NetFit, NetParts, PartsCause, Rho, RolledOff, SavedFullness, SeamVertex,
+    Section, Side, Size, SmoothOrder, SpanClaim, SpanProof, StationCache, Support, Undecided,
 };
 use scx_surface::{
     BlendSurface, Cone, Cylinder, Definition, Plane, Procedural, ProceduralError, Sphere, StandIn,
@@ -188,6 +189,13 @@ fn lead_in(length: f64) -> Section {
     }
 }
 
+fn saved(order: SmoothOrder, fullness: SavedFullness) -> Section {
+    Section::Smooth {
+        order,
+        fullness: Fullness::Saved(fullness),
+    }
+}
+
 fn sections() -> Vec<Section> {
     let rho = |x: f64| Section::Conic(Rho::new(x).unwrap());
     vec![
@@ -213,6 +221,8 @@ fn sections() -> Vec<Section> {
             order: SmoothOrder::G3,
             fullness: Fullness::Unimodal,
         },
+        saved(SmoothOrder::G2, SavedFullness::EqualArea),
+        saved(SmoothOrder::G4, SavedFullness::Unimodal),
         lead_in(1.0),
         lead_in(0.2),
         lead_in(0.1 + 0.2),
@@ -237,7 +247,58 @@ fn sizes() -> Vec<Size> {
 fn every_section_and_size_round_trips() {
     for section in sections() {
         for size in sizes() {
-            round_trip(&square(size, section));
+            let blend = square(size, section);
+            round_trip(&blend);
+            // blends between planes are equal under either rule, so the section is read by itself
+            assert_eq!(from_bin::<Blend>(&bin(&blend)).unwrap().section(), section);
+            assert_eq!(from_txt::<Blend>(&txt(&blend)).unwrap().section(), section);
+        }
+    }
+}
+
+/// Each fullness has its own tag, the last byte of a blend's record, and one that a version did not
+/// write is refused under that version's header. Without a header the tag alone says the section: 0
+/// and 1 are those scx up to 0.6.0 defined, whoever reads them.
+#[test]
+fn a_smooth_sections_rule_is_told_by_its_tag() {
+    let new = |fullness| Section::Smooth {
+        order: SmoothOrder::G2,
+        fullness,
+    };
+    let magic = scx_record::Magic::new(*b"TEST").unwrap();
+    for (section, tag, since) in [
+        (
+            saved(SmoothOrder::G2, SavedFullness::EqualArea),
+            0_u8,
+            1_u16,
+        ),
+        (saved(SmoothOrder::G2, SavedFullness::Unimodal), 1, 1),
+        (new(Fullness::EqualArea), 3, 40),
+        (new(Fullness::Unimodal), 4, 40),
+    ] {
+        let fields = bin(&square(Size::Constant(mm(2.0)), section));
+        assert_eq!(fields.last(), Some(&tag));
+        assert_eq!(from_bin::<Blend>(&fields).unwrap().section(), section);
+        for version in [37_u16, 38, 39, 40] {
+            let mut bytes = b"TEST".to_vec();
+            bytes.extend(version.to_le_bytes());
+            bytes.extend(&fields);
+            let mut r = Reader::new(&bytes);
+            assert_eq!(r.header(magic).unwrap(), version);
+            match Blend::take(&mut r) {
+                Ok(b) => {
+                    assert!(version >= since, "{version} {section:?}");
+                    assert_eq!(b.section(), section);
+                }
+                Err(e) => {
+                    assert!(version < since, "{version} {section:?}: {e:?}");
+                    let want = ReadCause::BadTag {
+                        record: "fullness",
+                        found: tag.into(),
+                    };
+                    assert_eq!(e.cause, want);
+                }
+            }
         }
     }
 }
@@ -2296,6 +2357,66 @@ fn a_blend_face_without_its_net_is_rebuilt() {
     );
 }
 
+/// A net built again as its face is read charges the reader's budget: the same face within what it
+/// takes, refused as out of budget one unit under it, not read with spans left unproved, and
+/// refused as stopped where the flag is set.
+#[test]
+fn a_net_built_again_ends_on_a_spent_budget_and_on_a_stop() {
+    let text = format!(
+        "blend\n{}\n0 1.2 0.000001 0 0\n1 0 0 0 1 0 0 0 1 0 0 0 false true\n",
+        txt(&chord_rim()).trim_end()
+    );
+    let read = |limit: u64, stop: &Stop| {
+        let mut r = TextReader::new(&text).within(Budget::new(limit), stop);
+        let face = Surface::take(&mut r);
+        (face, r.work().0.used())
+    };
+    let (whole, used) = read(u64::MAX, &Stop::new());
+    let whole = whole.unwrap();
+    assert_eq!(whole, from_txt(&text).unwrap());
+    assert!(used > 1);
+    assert_eq!(read(used, &Stop::new()).0.unwrap(), whole);
+    for limit in [0, 1, used / 2, used - 1] {
+        let e = read(limit, &Stop::new()).0.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Exhausted, "{limit}: {e:?}");
+    }
+    let stop = Stop::new();
+    stop.set();
+    let e = read(u64::MAX, &stop).0.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled, "{e:?}");
+}
+
+/// So does a body read through [`scx_record::read_text_within`] and [`scx_record::decode_within`]:
+/// the net of its one round is built again, which this takes a unit for, and the caller's budget has
+/// what was spent.
+#[test]
+fn a_body_ends_on_a_spent_budget_and_on_a_stop() {
+    let (doc, limits) = (Document::default(), Limits::default());
+    let whole = blend_body(OLD[1]);
+    let written = scx_record::write_text(&whole).unwrap();
+    let read = |limit: u64, stop: &Stop| {
+        let mut budget = Budget::new(limit);
+        let body = scx_record::read_text_within(OLD[1], &doc, limits, &mut budget, stop);
+        (body, budget.used())
+    };
+    let (body, used) = read(u64::MAX, &Stop::new());
+    assert_eq!(scx_record::write_text(&body.unwrap()).unwrap(), written);
+    assert_eq!(used, 1);
+    assert!(read(1, &Stop::new()).0.is_ok());
+    let e = read(0, &Stop::new()).0.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Exhausted, "{e:?}");
+    let stop = Stop::new();
+    stop.set();
+    let e = read(u64::MAX, &stop).0.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled, "{e:?}");
+
+    // Written today the body has its net, which is not built again.
+    let bytes = scx_record::encode(&whole).unwrap();
+    let mut budget = Budget::new(0);
+    let body = scx_record::decode_within(&bytes, &doc, limits, &mut budget, &Stop::new());
+    assert_eq!(scx_record::write_text(&body.unwrap()).unwrap(), written);
+}
+
 /// Faces of revolution nets the builder before row `PF9133` wrote, over a run from 0 to a
 /// quarter and `3e-8`, and to a quarter and `8e-14`, with the spans each net has. The tolerance
 /// each was kept to is between that builder's bound and today's.
@@ -2573,6 +2694,73 @@ fn a_blend_face_past_its_feet_round_trips() {
         }
     }
     assert!(!txt(&on).contains("blend_across") && txt(&on).contains("blend_net"));
+}
+
+/// The refusal of a face's range from `min` to `max`.
+fn range_refused(min: f64, max: f64) -> ReadCause {
+    let e = SurfaceError::Procedural(ProceduralError::Range { min, max });
+    ReadCause::Surface(Box::new(e))
+}
+
+/// `face`, whose binary record holds the range `over` at byte `at`, is refused where that range is
+/// out of order, as any other face's range is, and where an end of it is NaN, at that number.
+fn range_is_judged(face: &Surface, at: usize, over: Extent1d) {
+    let bytes = bin(face);
+    let (min, max) = (over.min(), over.max());
+    let ends = [min.to_le_bytes(), max.to_le_bytes()].concat();
+    assert_eq!(bytes[at..at + 16], ends);
+    let with = |ends: [f64; 2]| {
+        let mut b = bytes.clone();
+        b[at..at + 16].copy_from_slice(&ends.map(f64::to_le_bytes).concat());
+        from_bin::<Surface>(&b).unwrap_err()
+    };
+    // at the face's first field, behind the tag of its kind
+    let refused = ReadError::new(1, range_refused(max, min));
+    assert_eq!(with([max, min]), refused);
+    let nan = |at| ReadError::new(at, ReadCause::NonFinite);
+    assert_eq!(with([f64::NAN, max]), nan(at));
+    assert_eq!(with([min, f64::NAN]), nan(at + 8));
+}
+
+/// Row `PF14021`: a blend face's range that is out of order is [`ProceduralError::Range`], as every
+/// other face's is: the part of the section it is over, a revolved one's run, and the run of a
+/// record without its net (versions 1 and 2). A round held on an edge is in `held`.
+#[test]
+fn a_blend_faces_range_out_of_order_is_refused_as_any_faces() {
+    let whole = |blend: Blend, along: Extent1d| {
+        let (budget, stop) = (&mut Budget::unlimited(), &Stop::new());
+        blend
+            .to_nurbs(along, 1e-6, NetFit::Exact, budget, stop)
+            .unwrap()
+    };
+    let run = Extent1d::new(0.0, 1.2).unwrap();
+
+    // the record ends with the range across
+    let across = Extent1d::new(-0.25, 1.5).unwrap();
+    let net = whole(square(Size::Constant(mm(2.0)), Section::Circle), run);
+    let on = [false, false];
+    let part = BlendSurface::placed_across(net, &Affine::IDENTITY, on, Some(across)).unwrap();
+    let part = Surface::Procedural(Arc::new(Procedural::new(part).unwrap()));
+    range_is_judged(&part, bin(&part).len() - 16, across);
+
+    // the record ends with the run and whether there is a range across
+    let turned = face_of(whole(bore_rim(), run), &Affine::IDENTITY);
+    assert!(txt(&turned).starts_with("blend_revolved"));
+    range_is_judged(&turned, bin(&turned).len() - 17, run);
+
+    let old = |ends: &str| {
+        let blend = txt(&bore_rim());
+        let place = "1 0 0 0 1 0 0 0 1 0 0 0 false true";
+        from_txt::<Surface>(&format!(
+            "blend\n{}\n{ends} 0.000001 0 0\n{place}\n",
+            blend.trim_end()
+        ))
+    };
+    assert!(old("0 1.2").is_ok());
+    assert_eq!(old("1.2 0").unwrap_err().cause, range_refused(1.2, 0.0));
+    for ends in ["NaN 1.2", "0 NaN"] {
+        assert_eq!(old(ends).unwrap_err().cause, ReadCause::NonFinite, "{ends}");
+    }
 }
 
 /// A coarsened net's face (row PF2287) is written as `blend_coarse`, its certified net and its
@@ -2864,6 +3052,38 @@ fn a_support_standing_for_a_quadric_keeps_it_and_its_exact_class() {
         // the standing tag on the wall alone; the plane's tag unchanged
         let t = txt(&rim);
         assert_eq!(t.matches("back_standing ").count(), 1, "{what}: {t}");
+    }
+}
+
+/// What a support stands for is proved again as it is read, within the reader's budget: read on what
+/// it takes, out of budget on any less, stopped where the flag is set, in both encodings.
+#[test]
+fn a_standing_support_ends_on_a_spent_budget_and_on_a_stop() {
+    for (what, rim) in quadric_rims(true) {
+        let (bytes, text) = (bin(&rim), txt(&rim));
+        let read = |limit: u64, stop: &Stop| {
+            let mut b = Reader::new(&bytes).within(Budget::new(limit), stop);
+            let mut t = TextReader::new(&text).within(Budget::new(limit), stop);
+            let (from_b, from_t) = (Blend::take(&mut b), Blend::take(&mut t));
+            assert_eq!(b.work().0.used(), t.work().0.used(), "{what}");
+            assert_eq!(from_b.is_ok(), from_t.is_ok(), "{what}");
+            if let (Err(b), Err(t)) = (&from_b, &from_t) {
+                assert_eq!(b.cause, t.cause, "{what}");
+            }
+            (from_b, b.work().0.used())
+        };
+        let (whole, used) = read(u64::MAX, &Stop::new());
+        assert!(same(&whole.unwrap(), &rim), "{what}");
+        assert!(used > 1, "{what}");
+        assert!(same(&read(used, &Stop::new()).0.unwrap(), &rim), "{what}");
+        for limit in [0, 1, used / 2, used - 1] {
+            let e = read(limit, &Stop::new()).0.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Exhausted, "{what}, {limit}: {e:?}");
+        }
+        let stop = Stop::new();
+        stop.set();
+        let e = read(u64::MAX, &stop).0.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Cancelled, "{what}: {e:?}");
     }
 }
 
@@ -3606,3 +3826,7 @@ fn smooth_rounds_written_before_the_lead_in_read_back_the_same() {
     same_body(include_str!("data/body_v37_smooth_unimodal.txt"));
     same_body(include_str!("data/body_v38_smooth_equal_area.txt"));
 }
+
+/// Faces of rounds held on an edge (format version 41).
+#[path = "blend/held.rs"]
+mod held;

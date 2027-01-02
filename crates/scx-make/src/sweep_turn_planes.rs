@@ -15,8 +15,8 @@
 //! piece sweeps ([`turned_piece`]: the piece, its turned copy and its edges' surfaces of
 //! revolution; one to one because the turn crosses the piece's plane one way over it and
 //! stops short of a whole turn). The front (wholly front faces whole and cut faces' front
-//! pieces, joined edge to edge into one sheet, [`front_sheet`]) sweeps in patches every orbit
-//! meets at most once ([`meets_once`], split up front by [`once_met`]): a patch's walls stand
+//! pieces, those that share edges joined into one sheet, [`joined`] and [`front_sheet`]) sweeps in
+//! patches every orbit meets at most once ([`meets_once`], split up front by [`once_met`]): a patch's walls stand
 //! only on its rim, so no two pieces stand on one wall inside it (beyond the pin, which
 //! sweeps face by face; there the union met singular contacts between the twin walls, SD50;
 //! where two sub-patches meet it still can, PF1560). The pin
@@ -40,13 +40,14 @@
 
 use core::f64::consts::TAU;
 
+use scx_base::union_find;
 use scx_boolean::{BooleanOp, boolean_all};
 use scx_brep::op::Cx;
 use std::collections::{BTreeMap, BTreeSet};
 
-use scx_brep::{Brep, Edge, EdgeId, EdgeShape, Face, FaceId, FaceSide, VertexId};
-use scx_curve::Curve;
-use scx_num::budget::Budget;
+use scx_brep::{Brep, Edge, EdgeId, EdgeShape, Face, FaceId, FaceSide, Use, VertexId};
+use scx_curve::{Curve, CurveError};
+use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::vector2d::Point2;
@@ -146,7 +147,13 @@ fn turned(
     // patches, each split up front into sub-patches every orbit meets at most once: such a
     // sub-patch sweeps one solid with walls only on its boundary, so no two pieces stand on
     // one wall inside it; a face or piece left alone sweeps by itself.
-    if !fronts.is_empty() {
+    // The front may fall into parts no edge joins: each is a sheet of its own.
+    for fronts in joined(fronts, zone, budget, cx.stop)? {
+        if let [alone] = &fronts[..]
+            && slips_back(alone, k, zone, budget, cx.stop)?
+        {
+            continue;
+        }
         let sheet = front_sheet(&fronts, zone, cx)?;
         let faces: Vec<(Face<'_>, f64)> = sheet
             .faces
@@ -359,8 +366,331 @@ fn edge_at(e: Edge<'_>, x: Point3) -> f64 {
     (x - p).dot(d) / d.dot(d)
 }
 
-/// The front as one sheet: each of `fronts` (in order) a face of it, a wholly front face
-/// whole and a cut face's front piece (its front corners and the two points where the
+/// A front, by its place in the list, and the stretch of an edge it keeps ([`stretch`]).
+type Kept = (usize, [f64; 2]);
+
+/// The stretch of its `at`th use's edge that `front` keeps, as parameters on the edge
+/// ([`edge_at`]), or `None` where it keeps nothing of it.
+fn stretch(front: &Front<'_>, at: usize, u: Use<'_>) -> Option<[f64; 2]> {
+    let Some(cut) = &front.cut else {
+        return Some([0.0, 1.0]);
+    };
+    let side = |i: usize| cut.signs.get(i).copied().unwrap_or(false);
+    let (a, b) = (side(at), side((at + 1) % cut.signs.len()));
+    if a && b {
+        return Some([0.0, 1.0]);
+    }
+    if !a && !b {
+        return None;
+    }
+    let (p, q) = (u.start().point(), u.end().point());
+    let x = edge_at(u.edge(), cut.crossing(p, q));
+    let kept = edge_at(u.edge(), if a { p } else { q });
+    Some([x.min(kept), x.max(kept)])
+}
+
+/// The work of a walk of many short steps: a unit for each [`Walk::BLOCK`] of them, taken before the
+/// first of the block, where the stop is asked too.
+struct Walk<'a> {
+    budget: &'a mut Budget,
+    stop: &'a Stop,
+    /// The steps still paid for.
+    left: usize,
+}
+
+impl Walk<'_> {
+    /// The steps to a unit: each reads an edge's ends or a few numbers from a map.
+    const BLOCK: usize = 16;
+
+    /// Pays for one step, before it is taken.
+    fn step(&mut self) -> Result<(), SweepSolidError> {
+        if self.left == 0 {
+            self.stop.check().map_err(MakeError::from)?;
+            self.charge(1)?;
+            self.left = Self::BLOCK;
+        }
+        self.left -= 1;
+        Ok(())
+    }
+
+    /// Pays for sorting `n` things, before it is done.
+    fn sort(&mut self, n: usize) -> Result<(), SweepSolidError> {
+        self.stop.check().map_err(MakeError::from)?;
+        let compared = n * n.checked_ilog2().unwrap_or(0) as usize;
+        self.charge(compared.div_ceil(Self::BLOCK) as u64)
+    }
+
+    fn charge(&mut self, units: u64) -> Result<(), SweepSolidError> {
+        self.budget
+            .charge(units)
+            .map_err(|e| MakeError::from(CurveError::Exhausted(e)).into())
+    }
+}
+
+/// Joins in `parent` the owners of the stretches in `list`, all of one edge `length` long, that share
+/// more than the zone.
+///
+/// In the order they begin, a stretch that shares more than that with any before it shares as much with
+/// the one of them that reaches furthest, and so does that other one: one comparison each finds the same
+/// groups as all the pairs.
+fn join_overlapping(
+    mut list: Vec<Kept>,
+    length: f64,
+    zone: f64,
+    parent: &mut [usize],
+    walk: &mut Walk<'_>,
+) -> Result<(), SweepSolidError> {
+    if list.len() > 2 {
+        walk.sort(list.len())?;
+    }
+    list.sort_by(|(_, [a, _]), (_, [b, _])| a.total_cmp(b));
+    let mut furthest: Option<(usize, f64)> = None;
+    for (i, [a, b]) in list {
+        walk.step()?;
+        if let Some((j, end)) = furthest
+            && (b.min(end) - a) * length > zone
+        {
+            union_find::join(parent, i, j);
+        }
+        if furthest.is_none_or(|(_, end)| b > end) {
+            furthest = Some((i, b));
+        }
+    }
+    Ok(())
+}
+
+/// `fronts` in groups joined along the stretches of edges they share, by more than the zone, each in
+/// the order they came: two parts of the front may meet nowhere, or in a corner alone.
+// perf: each front's edges once, and each edge's stretches in the order they begin, however many fronts
+// lie on it; paid from `budget`, 16 steps a unit.
+fn joined<'a>(
+    fronts: Vec<Front<'a>>,
+    zone: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<Vec<Front<'a>>>, SweepSolidError> {
+    let mut walk = Walk {
+        budget,
+        stop,
+        left: 0,
+    };
+    let mut on: BTreeMap<EdgeId, (f64, Vec<Kept>)> = BTreeMap::new();
+    for (i, front) in fronts.iter().enumerate() {
+        for (at, u) in front.face.uses().enumerate() {
+            walk.step()?;
+            if let Some(kept) = stretch(front, at, u) {
+                let e = u.edge();
+                let length = || e.start().point().distance(e.end().point());
+                let (_, list) = on.entry(e.id()).or_insert_with(|| (length(), Vec::new()));
+                list.push((i, kept));
+            }
+        }
+    }
+    let mut parent: Vec<usize> = Vec::with_capacity(fronts.len());
+    for i in 0..fronts.len() {
+        walk.step()?;
+        parent.push(i);
+    }
+    for (length, list) in on.into_values() {
+        join_overlapping(list, length, zone, &mut parent, &mut walk)?;
+    }
+    // a group's root is the first of its fronts
+    let mut out: BTreeMap<usize, Vec<Front<'a>>> = BTreeMap::new();
+    for (i, front) in fronts.into_iter().enumerate() {
+        walk.step()?;
+        out.entry(union_find::root(&mut parent, i))
+            .or_default()
+            .push(front);
+    }
+    Ok(out.into_values().collect())
+}
+
+/// Whether a cut face's front part sweeps nothing that is a zone or more from the solid, and comes back
+/// into its face. It is left out then, as a face that leads by less than the zone is ([`front_parts`]):
+/// what it sweeps is a lens thinner than the zone, which the union would refuse as a wall.
+///
+/// **The path.** Let `a = (x - o) . m`, `m = n x k`, and `b = (x - o) . (n - (n . k) k)`. After a turn by
+/// `t` the point `x` stands `sin(t) a - (1 - cos(t)) b` outside the face's plane, at most
+/// `h = |(a, b)| - b` over all `t`. It is in the plane again at its mirror image `x'` across the
+/// characteristic. On the way it is off the chord from `x` to `x'` in one direction, square to the
+/// chord and to the axis: a step of `1` out of the plane goes with a step `drift` in it, along the
+/// characteristic, which is long where the face is nearly square to the axis. For `b >= 0` the path is
+/// at most half a circle, so it is over the chord all the way. A part with `b < 0` anywhere is kept.
+///
+/// **The way back.** Every point of the part has to come back into the face. The part is taken where it
+/// is convex and the foot of each of its corners on the characteristic is on it: then all its chords
+/// are in the part and its mirror image. The mirror image has to be on the face: no stretch of the rest
+/// of the loop runs into it, and its middle is inside the loop. A point that has come back is in the
+/// solid; what it sweeps when it leaves again is swept by the front it leaves across.
+///
+/// **How far from the solid.** A point of the path is over a point of the chord, at most `h` out. Where
+/// the chord is at the share `t` of its way from the foot to `x`, the path is out by no more than
+/// `a a / (2 b) (1 - t t)`, and by `drift` times that along the characteristic. There it is over the face
+/// still, or past its side by `past`, and no further from the solid than `|(h, past)|`. For each side and
+/// each `t` this is convex in `x` (a square over a positive affine function is), so it is greatest at a
+/// corner of the part. A part that gets a zone away is kept, and so is one short of that by no more than
+/// rounding.
+///
+/// All of it is read to `slack`, so a corner in the middle of a straight side, or a side that lies on its
+/// own mirror image, is not taken for a bend or for a way in. The points deeper than `slack` within all
+/// sides are on the face for certain, and each point of the part is within `shrunk` of one whose path
+/// stays as near to its own: that is added to the distance.
+///
+/// Paid as [`joined`] is: a step for each corner, and for each side of the part with each of its corners
+/// and with each stretch of the rest of the loop.
+// perf: the sides of the part times the corners of the face, for a part that stays within the zone of its
+// plane alone; any other ends at its first corner outside.
+fn slips_back(
+    front: &Front<'_>,
+    k: Vec3,
+    zone: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, SweepSolidError> {
+    let Some(cut) = &front.cut else {
+        return Ok(false);
+    };
+    let mut walk = Walk {
+        budget,
+        stop,
+        left: 0,
+    };
+    let (n, m) = (front.n, cut.m);
+    let (m2, off) = (m.dot(m), n - k * n.dot(k));
+    let within = zone * (1.0 - 1e-9);
+    let lead = |p: Point3| (p - cut.origin).dot(m);
+    // the most a point gets out of the plane, or `None` where it is a zone or its path is no arc
+    // over the chord
+    let lift = |p: Point3| {
+        let (a, b) = (lead(p), (p - cut.origin).dot(off));
+        // `|(a, b)| - b`, without the loss of digits where `a` is small
+        let out = a * a / (fmath::hypot(a, b) + b);
+        (b >= 0.0 && out < within).then_some(out)
+    };
+    // the part's corners in the loop's order, each with its lift, and the rest of the loop
+    let (mut part, mut rest) = (Vec::new(), Vec::new());
+    let next = cut.signs.iter().cycle().skip(1);
+    for (u, (&a, &b)) in front.face.uses().zip(cut.signs.iter().zip(next)) {
+        walk.step()?;
+        let (p, q) = (u.start().point(), u.end().point());
+        let x = (a != b).then(|| cut.crossing(p, q));
+        for c in a.then_some(p).into_iter().chain(x) {
+            let Some(out) = lift(c) else {
+                return Ok(false);
+            };
+            part.push((c, out));
+        }
+        if !a {
+            rest.push((p, x.unwrap_or(q)));
+        } else if let Some(x) = x {
+            rest.push((x, q));
+        }
+    }
+    let Some(&(first, _)) = part.first() else {
+        return Ok(false);
+    };
+    let after = || part.iter().cycle().skip(1);
+    let (mut area, mut middle) = (0.0, Vec3::ZERO);
+    for (&(p, _), &(q, _)) in part.iter().zip(after()) {
+        walk.step()?;
+        area += (p - first).cross(q - first).dot(n);
+        middle += p - first;
+    }
+    let middle = first + middle * (1.0 / part.len() as f64);
+    // each side of the part: a point on it and its unit normal in the plane, inward
+    let slack = 1e-5 * zone;
+    let mut sides: Vec<(Point3, Vec3)> = Vec::with_capacity(part.len());
+    let (mut room, mut reach) = (f64::INFINITY, 0.0_f64);
+    for (&(p, _), &(q, _)) in part.iter().zip(after()) {
+        walk.step()?;
+        let Some(v) = n.cross(q - p).normalized() else {
+            return Ok(false);
+        };
+        let v = v.as_vec() * area.signum();
+        room = room.min((middle - p).dot(v));
+        reach = reach.max((p - middle).length());
+        sides.push((p, v));
+    }
+    if room <= slack {
+        return Ok(false);
+    }
+    // a point of the part, moved to the middle by this share of its way, is `slack` within all sides
+    let shrunk = 2.0 * slack / (room + slack) * reach;
+    let drift = off * (1.0 / m2) - n;
+    let step = drift.length();
+    for &(p, out) in &part {
+        let a = lead(p);
+        let foot = p - m * (a / m2);
+        // the path is no further off the chord than `bow (1 - t t)`, `t` from the foot to the corner
+        let bow = if a == 0.0 {
+            0.0
+        } else {
+            a * a / (2.0 * (p - cut.origin).dot(off))
+        };
+        let mut past = 0.0_f64;
+        for &(at, v) in &sides {
+            walk.step()?;
+            let [here, below] = [p, foot].map(|x| (x - at).dot(v) + slack);
+            if here < 0.0 || below < 0.0 {
+                return Ok(false);
+            }
+            // how fast the path nears this side as it goes out
+            let nears = -drift.dot(v);
+            if nears <= 0.0 {
+                continue;
+            }
+            // past the side by `over` square to it at the most, so by more along the characteristic
+            let most = bow * nears;
+            let t = if most > 0.0 {
+                ((below - here) / (2.0 * most)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let over = most * (1.0 - t * t) - below + (below - here) * t;
+            if over > 0.0 {
+                past = past.max(over * step / nears);
+            }
+        }
+        if fmath::hypot(out, past) + shrunk >= within {
+            return Ok(false);
+        }
+    }
+    // The rest of the loop, mirrored, against the part: no stretch of it `slack` within all sides, and the
+    // middle inside it, by the stretches a ray from there away from the characteristic crosses.
+    let mirrored = |p: Point3| p - m * (2.0 * lead(p) / m2);
+    let across = n.cross(m);
+    let beside = |p: Point3| (p - middle).dot(across);
+    let mut inside = false;
+    for (p, q) in rest {
+        walk.step()?;
+        let (p, q) = (mirrored(p), mirrored(q));
+        let (a, b) = (beside(p), beside(q));
+        if (a > 0.0) != (b > 0.0) && (p + (q - p) * (a / (a - b)) - middle).dot(m) > 0.0 {
+            inside = !inside;
+        }
+        let (mut from, mut to) = (0.0_f64, 1.0_f64);
+        for &(at, v) in &sides {
+            walk.step()?;
+            let (a, b) = ((p - at).dot(v) - slack, (q - at).dot(v) - slack);
+            if a <= 0.0 && b <= 0.0 {
+                to = from;
+                break;
+            }
+            if a < 0.0 {
+                from = from.max(a / (a - b));
+            } else if b < 0.0 {
+                to = to.min(a / (a - b));
+            }
+        }
+        if to > from {
+            return Ok(false);
+        }
+    }
+    Ok(inside)
+}
+
+/// A part of the front ([`joined`]) as one sheet: each of `fronts` (in order) a face of it, a
+/// wholly front face whole and a cut face's front piece (its front corners and the two points where the
 /// characteristic crosses its edges), with every stretch of an edge two of them share one
 /// edge of the sheet. An edge a piece leaves part way is split there in each face that uses
 /// it, so the faces meet edge to edge. Every face's normal is outward.
@@ -601,8 +931,8 @@ pub(crate) fn front_pieces(
         &mut budget,
         cx.stop,
     )
-    .map_err(SweepSolidError::Planar)?;
-    Ok(out.into_iter().map(|p| p.region).collect())
+    .map_err(crate::sweep_turn::of_read)?;
+    crate::sweep_turn::unpinched(out)
 }
 
 /// The faces of `whole` joined into patches by the edges they share, each patch in the order
@@ -935,6 +1265,7 @@ mod tests {
     use super::*;
     use scx_brep::Document;
     use scx_brep::op::PlainCx;
+    use scx_num::error::ErrorKind;
 
     /// The brep-bench creased bar (a convex polyhedron: a drafted bar's sections at heights
     /// -4, 0 and 4 along `n` rectangles), leaning 20 degrees, 10 out from `z`.
@@ -970,6 +1301,234 @@ mod tests {
             .body
     }
 
+    /// A small leading part is left out where its mirror image across the characteristic lies on the
+    /// face ([`slips_back`]). The cube of #3500: the face x = 14 leads at its corner (14, 0.29, 2)
+    /// alone, and that corner comes back at (14, 0.3096, 1.9971). A notch from y = 0.305 on, 0.1 deep,
+    /// takes that place from the face, so the part stays in the front; the same notch from y = 0.5 on
+    /// does not reach it.
+    #[test]
+    fn a_small_leading_part_whose_way_back_misses_the_face_is_kept() {
+        let doc = Document::default();
+        let zone = doc.resolution().zone().mm();
+        let (o, k) = (
+            Point3::ORIGIN,
+            Vec3::new(-0.05, 0.15, 1.0).normalized().unwrap().as_vec(),
+        );
+        for (notch, left_out) in [(None, true), (Some(0.305), false), (Some(0.5), true)] {
+            let mut outline = vec![[0.29, -1.0], [3.29, -1.0], [3.29, 2.0]];
+            if let Some(y) = notch {
+                outline.extend([[1.0, 2.0], [1.0, 1.9], [y, 1.9], [y, 2.0]]);
+            }
+            outline.push([0.29, 2.0]);
+            let n = outline.len();
+            let corners: Vec<Point3> = [11.0, 14.0]
+                .iter()
+                .flat_map(|&x| outline.iter().map(move |&[y, z]| Point3::new(x, y, z)))
+                .collect();
+            let mut rings = vec![(0..n).rev().collect::<Vec<_>>(), (n..2 * n).collect()];
+            rings.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+            let body = crate::polyhedron(&corners, &rings, &mut PlainCx::new().cx(&doc))
+                .unwrap()
+                .body;
+            let (fronts, _) = front_parts(&body, o, k, zone).unwrap();
+            let on: Vec<_> = fronts.iter().filter(|f| f.n.x > 0.5).collect();
+            assert_eq!(on.len(), 1, "{notch:?}");
+            assert!(on[0].cut.is_some(), "{notch:?}");
+            let asked = |limit: u64, stop: &Stop| {
+                let mut budget = Budget::new(limit);
+                let out = slips_back(on[0], k, zone, &mut budget, stop);
+                (budget.used(), out)
+            };
+            let (work, out) = asked(u64::MAX, &Stop::new());
+            assert_eq!(out.unwrap(), left_out, "{notch:?}");
+            // a unit too few ends it as exhausted, and a stop as stopped
+            let short = asked(work - 1, &Stop::new()).1.unwrap_err();
+            assert_eq!(short.kind(), ErrorKind::Exhausted, "{notch:?}");
+            let set = Stop::new();
+            set.set();
+            let stopped = asked(u64::MAX, &set).1.unwrap_err();
+            assert_eq!(stopped.kind(), ErrorKind::Cancelled, "{notch:?}");
+        }
+    }
+
+    /// The prism of `outline` between the planes `down` below `at` and `at`, whose `z` is its outward
+    /// normal there.
+    fn prism(outline: &[[f64; 2]], at: &Frame, down: f64) -> Brep {
+        let n = outline.len();
+        let corners: Vec<Point3> = [-down, 0.0]
+            .iter()
+            .flat_map(|&h| {
+                (outline.iter()).map(move |&[x, y]| {
+                    at.origin() + at.x().as_vec() * x + at.y().as_vec() * y + at.z().as_vec() * h
+                })
+            })
+            .collect();
+        let mut rings = vec![(0..n).rev().collect::<Vec<_>>(), (n..2 * n).collect()];
+        rings.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+        let doc = Document::default();
+        crate::polyhedron(&corners, &rings, &mut PlainCx::new().cx(&doc))
+            .unwrap()
+            .body
+    }
+
+    /// Whether the leading part of the top of [`prism`] is left out about `k` through the origin.
+    fn top_slips(outline: &[[f64; 2]], at: &Frame, k: Vec3) -> bool {
+        let zone = Document::default().resolution().zone().mm();
+        let body = prism(outline, at, 1.0);
+        let (fronts, _) = front_parts(&body, Point3::ORIGIN, k, zone).unwrap();
+        let top: Vec<_> = (fronts.iter())
+            .filter(|f| f.n.dot(at.z().as_vec()) > 0.999)
+            .collect();
+        assert_eq!(top.len(), 1);
+        assert!(top[0].cut.is_some());
+        slips_back(top[0], k, zone, &mut Budget::unlimited(), &Stop::new()).unwrap()
+    }
+
+    /// The side 4 from the axis and along it, `x` against the axis and `y` the way it turns: a point
+    /// `h` before the foot of the axis gets `hypot(4, h) - 4` out.
+    fn beside_the_axis() -> (Frame, Vec3) {
+        let k = Vec3::new(0.48, 0.6, 0.64);
+        let n = Vec3::new(0.8, 0.0, -0.6);
+        (Frame::new(Point3::ORIGIN + n * 4.0, n, -k).unwrap(), k)
+    }
+
+    /// A part that gets out by exactly the resolution stays in the front, one a thousandth short of
+    /// it is left out, wherever the loop begins.
+    #[test]
+    fn a_leading_part_exactly_the_resolution_out_is_kept() {
+        let (at, k) = beside_the_axis();
+        let zone = Document::default().resolution().zone().mm();
+        for (part, left_out) in [(1.001, false), (1.0, false), (0.999, true), (0.5, true)] {
+            let out = part * zone;
+            let h = (out * (out + 8.0)).sqrt();
+            let mut outline = vec![[0.0, -h], [1.0, 1.0], [-1.0, 1.0]];
+            for _ in 0..3 {
+                assert_eq!(top_slips(&outline, &at, k), left_out, "{part}");
+                outline.rotate_left(1);
+            }
+        }
+    }
+
+    /// A corner in the middle of a straight side of the part, and sides square to the characteristic,
+    /// which lie on their own mirror images, change nothing. A side that leans in over the mirrored
+    /// part does.
+    #[test]
+    fn a_leading_part_is_judged_by_its_shape_and_not_by_its_corners() {
+        let (at, k) = beside_the_axis();
+        let h = 0.004;
+        let strip = |lean: f64| vec![[-1.0, -h], [1.0, -h], [1.0 - lean, 1.0], [-1.0, 1.0]];
+        assert!(top_slips(&strip(0.0), &at, k));
+        assert!(top_slips(&strip(-0.1), &at, k));
+        assert!(!top_slips(&strip(0.1), &at, k));
+        let split = |n: usize| {
+            let mut outline = Vec::new();
+            for (p, q) in [
+                ([0.0, -h], [1.0, 1.0]),
+                ([1.0, 1.0], [-1.0, 1.0]),
+                ([-1.0, 1.0], [0.0, -h]),
+            ] {
+                outline.extend((0..n).map(|i| {
+                    // closer together towards the small part
+                    let t = i as f64 / n as f64;
+                    let back = 1.0 - t;
+                    let t = if p[0] == 0.0 {
+                        t * t * t
+                    } else {
+                        1.0 - back * back * back
+                    };
+                    [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]
+                }));
+            }
+            outline
+        };
+        for n in [1, 2, 5, 12] {
+            assert!(top_slips(&split(n), &at, k), "{n}");
+        }
+    }
+
+    /// On a roof that rises 1 in 10 about the upright axis a point goes ten times as far along the
+    /// characteristic as out of the plane. The corner 20 from the axis and `h` before it goes past the
+    /// roof's side by about `h h / 40`: more than the resolution at `h = 0.04`, though it is less than that
+    /// out of the plane, so the part is kept. The corner 10 from the axis goes twice as far, over the roof all the way.
+    #[test]
+    fn a_leading_part_that_goes_past_the_side_of_its_face_is_kept() {
+        let up = Vec3::new(1.0, 0.0, 10.0).normalized().unwrap().as_vec();
+        let x = Vec3::new(10.0, 0.0, -1.0).normalized().unwrap().as_vec();
+        let run = 101f64.sqrt() / 10.0;
+        let from = Point3::new(0.0, 0.0, 2.0);
+        // the roof as it is, and its reflection across `y = 0` with the turn the other way
+        for (side, k) in [(1.0, Vec3::Z), (-1.0, -Vec3::Z)] {
+            let at = Frame::new(from, up, x).unwrap();
+            let slips = |h: f64| {
+                let mut outline = vec![
+                    [10.0 * run, -h * side],
+                    [20.0 * run, -h * side],
+                    [20.0 * run, side],
+                    [10.0 * run, side],
+                ];
+                if side < 0.0 {
+                    outline.reverse();
+                }
+                top_slips(&outline, &at, k)
+            };
+            for (h, left_out) in [
+                (0.015, true),
+                (0.0195, true),
+                (0.0201, false),
+                (0.04, false),
+            ] {
+                assert_eq!(slips(h), left_out, "{side} {h}");
+            }
+            // out of the plane by more than the resolution
+            assert!(!slips(0.05), "{side}");
+        }
+        // a pointed part goes 0.00003 sideways, but only where the roof is already wide enough under it
+        let at = Frame::new(from, up, x).unwrap();
+        let pointed = |h: f64, wide: f64| {
+            let (tip, wide) = (15.0 * run, wide * run);
+            let outline = [[tip, -h], [tip + wide, 1.0], [tip - wide, 1.0]];
+            top_slips(&outline, &at, Vec3::Z)
+        };
+        assert!(pointed(0.03, 5.0));
+        assert!(!pointed(0.03, 0.0005));
+        // where the side leans in, the foot of the corner on the characteristic is past the part
+        let at = Frame::new(from, up, x).unwrap();
+        let lean = |by: f64| {
+            let end = 20.0 * run;
+            let (from, h) = (10.0 * run, 0.015);
+            let outline = [[from, -h], [end, -h], [end + by, 1.0], [from, 1.0]];
+            top_slips(&outline, &at, Vec3::Z)
+        };
+        assert!(lean(0.001));
+        assert!(!lean(-0.001));
+    }
+
+    /// Where the axis goes through the face beside the part, a point of the characteristic past it
+    /// goes out at once and stays out for most of the turn: the part is kept, though its one corner off
+    /// the characteristic gets out by less than the resolution.
+    #[test]
+    fn a_leading_part_the_axis_goes_through_is_kept() {
+        let k = Vec3::Z;
+        let at = Frame::new(
+            Point3::ORIGIN,
+            Vec3::new(0.6, 0.0, 0.8),
+            Vec3::new(0.8, 0.0, -0.6),
+        )
+        .unwrap();
+        // the characteristic is y = 0, which the part meets at x = 5 and at `far`
+        for (far, left_out) in [(-5.0, false), (-0.1, false), (0.1, true)] {
+            let end = 4.0 + 2.0 * (far - 4.0);
+            let outline = [
+                [4.0, -0.001],
+                [6.0, 0.001],
+                [6.0, 5.0],
+                [end, 5.0],
+                [end, 0.001],
+            ];
+            assert_eq!(top_slips(&outline, &at, k), left_out, "{far}");
+        }
+    }
+
     /// The refusing branch of [`meets_once`]: the creased bar's whole front about `z` (its
     /// wholly front faces and its cut faces' front pieces, joined into one sheet) is met
     /// twice by orbits just past its outer face, so it is not certified whole; [`once_met`]
@@ -1003,5 +1562,174 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), faces.len());
+    }
+
+    /// `face` as a front of its own, all of it leading.
+    fn whole(face: Face<'_>) -> Front<'_> {
+        Front {
+            face,
+            s: 1.0,
+            n: Vec3::Z,
+            cut: None,
+        }
+    }
+
+    /// The sides of a prism, its two ends left out.
+    fn walls(body: &Brep) -> Vec<Front<'_>> {
+        body.faces().skip(2).map(whole).collect()
+    }
+
+    /// The work [`joined`] takes from `limit` units for `fronts`, and the sizes of the groups.
+    fn grouped(
+        fronts: Vec<Front<'_>>,
+        limit: u64,
+        stop: &Stop,
+    ) -> (u64, Result<Vec<usize>, SweepSolidError>) {
+        let mut budget = Budget::new(limit);
+        let out = joined(fronts, 1e-5, &mut budget, stop);
+        let sizes = out.map(|groups| groups.iter().map(Vec::len).collect());
+        (budget.used(), sizes)
+    }
+
+    /// The joining of a large front pays for its steps: all sides of a prism of many, and one side many
+    /// times over, so that all lie on the same four edges. Ten times the sides take about ten times the
+    /// work; a unit too few ends it as exhausted, and a stop as stopped.
+    #[test]
+    fn joining_a_large_front_is_paid_and_stops() {
+        let doc = Document::default();
+        let sides = |n: usize| {
+            let at = |i: usize, z: f64| {
+                let t = TAU * i as f64 / n as f64;
+                Point3::new(500.0 * fmath::cos(t), 500.0 * fmath::sin(t), z)
+            };
+            let corners: Vec<_> = [0.0, 1.0]
+                .iter()
+                .flat_map(|&z| (0..n).map(move |i| at(i, z)))
+                .collect();
+            let mut rings = vec![(0..n).rev().collect::<Vec<_>>(), (n..2 * n).collect()];
+            rings.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+            crate::polyhedron(&corners, &rings, &mut PlainCx::new().cx(&doc))
+                .unwrap()
+                .body
+        };
+        let (small, large) = (sides(200), sides(2000));
+        let one = |n: usize| -> Vec<Front<'_>> {
+            let face = small.faces().nth(2).unwrap();
+            (0..n).map(|_| whole(face)).collect()
+        };
+        let free = Stop::new();
+        let set = Stop::new();
+        set.set();
+        for (same, count) in [(false, 2000), (true, 20_000)] {
+            let few = if same { one(2000) } else { walls(&small) };
+            let many = || if same { one(count) } else { walls(&large) };
+            let (base, _) = grouped(few, u64::MAX, &free);
+            let (work, sizes) = grouped(many(), u64::MAX, &free);
+            assert_eq!(sizes.unwrap(), [count]);
+            assert!(
+                work >= count as u64 / 4 && work <= 14 * base,
+                "{base} {work}"
+            );
+            assert!(grouped(many(), work, &free).1.is_ok());
+            for short in [0, 1, work / 2, work - 1] {
+                let (used, out) = grouped(many(), short, &free);
+                assert_eq!(out.unwrap_err().kind(), ErrorKind::Exhausted, "{short}");
+                assert!(used > short && used <= work, "{short}: {used}");
+            }
+            let (used, out) = grouped(many(), u64::MAX, &set);
+            assert_eq!(out.unwrap_err().kind(), ErrorKind::Cancelled);
+            assert_eq!(used, 0);
+        }
+    }
+
+    /// A box 2.2e-5 by 2.2e-5 by 4.3e-5 on a leaning axis. On its upright at x = y = 0 the sides +X and +Y
+    /// keep stretches that share 1e-5, the zone and no more: [`front_sheet`] takes the two crossings for
+    /// one, so the sides aren't joined there. As parts of the edge the overlap is rounded to more than
+    /// the zone's.
+    #[test]
+    fn fronts_that_share_the_zone_and_no_more_are_two_sheets() {
+        let doc = Document::default();
+        let zone = doc.resolution().zone().mm();
+        let (w, h) = (0.000_022, 0.000_043);
+        let corners: Vec<Point3> = [0.0, h]
+            .into_iter()
+            .flat_map(|z| {
+                [[-w, -w], [0.0, -w], [0.0, 0.0], [-w, 0.0]].map(|[x, y]| Point3::new(x, y, z))
+            })
+            .collect();
+        let mut rings = vec![vec![3, 2, 1, 0], vec![4, 5, 6, 7]];
+        rings.extend([(1, 2), (2, 3), (0, 1), (3, 0)].map(|(i, j)| vec![i, j, j + 4, i + 4]));
+        let body = crate::polyhedron(&corners, &rings, &mut PlainCx::new().cx(&doc))
+            .unwrap()
+            .body;
+        let origin = Point3::new(8.568_75e-5, 4.568_75e-5, 0.0);
+        let k = Vec3::new(4.0, 4.0, -1.0).normalized().unwrap().as_vec();
+        let (fronts, loose) = front_parts(&body, origin, k, zone).unwrap();
+        assert!(loose.is_empty());
+        let groups = joined(fronts, zone, &mut Budget::unlimited(), &Stop::new()).unwrap();
+        let ways: Vec<Vec<[f64; 3]>> = groups
+            .iter()
+            .map(|g| g.iter().map(|f| f.n.to_array().map(f64::round)).collect())
+            .collect();
+        let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let back = |v: [f64; 3]| v.map(|c| 0.0 - c);
+        assert_eq!(ways, [vec![z, x, back(y)], vec![y, back(x)]]);
+        for group in &groups {
+            front_sheet(group, zone, &mut PlainCx::new().cx(&doc)).unwrap();
+        }
+    }
+
+    /// Stretches of one edge, some apart, some touching in a point, some inside others, are joined as
+    /// comparing each two of them joins them.
+    #[test]
+    fn stretches_of_one_edge_join_as_all_pairs_do() {
+        let mut state = 7_u64;
+        let mut next = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut split = 0;
+        for _ in 0..500 {
+            // on a grid of sixteenths, so that many end where others begin
+            let list: Vec<Kept> = (0..next(9) as usize)
+                .map(|i| {
+                    let a = next(16);
+                    let b = a + 1 + next(16 - a).min(4);
+                    (i, [a as f64 / 16.0, b as f64 / 16.0])
+                })
+                .collect();
+            // the zone nothing, one part of the grid, and one or two of an edge of a few zones
+            for (length, zone) in [
+                (1.0, 0.0),
+                (3.0, 3.0 / 16.0),
+                (1.6e-4, 1.0e-5),
+                (4.3e-5, 5.375e-6),
+            ] {
+                let mut want: Vec<usize> = (0..list.len()).collect();
+                for (i, [a, b]) in &list {
+                    for (j, [c, d]) in &list {
+                        if (b.min(*d) - a.max(*c)) * length > zone {
+                            union_find::join(&mut want, *i, *j);
+                        }
+                    }
+                }
+                let mut got: Vec<usize> = (0..list.len()).collect();
+                let mut walk = Walk {
+                    budget: &mut Budget::unlimited(),
+                    stop: &Stop::new(),
+                    left: 0,
+                };
+                join_overlapping(list.clone(), length, zone, &mut got, &mut walk).unwrap();
+                let roots = |mut p: Vec<usize>| -> Vec<usize> {
+                    (0..p.len()).map(|i| union_find::root(&mut p, i)).collect()
+                };
+                let (want, got) = (roots(want), roots(got));
+                split += usize::from(want.iter().any(|&r| r > 0));
+                assert_eq!(got, want, "{list:?} {length} {zone}");
+            }
+        }
+        assert!(split > 100);
     }
 }

@@ -39,7 +39,6 @@
 //! | crossings found on 48 samples per free curve (`MEET_SAMPLES`), a miss taking the tangents' meet | the crossing proved; a pair not decided is refused ([`LoopOffsetError::Undecided`]) |
 //! | an ellipse arc is no kind of `Seg2` | refused by name ([`LoopOffsetError::Ellipse`]) |
 
-use core::f64::consts::TAU;
 use core::fmt;
 use std::collections::BTreeSet;
 
@@ -53,16 +52,17 @@ use scx_num::frame::Sense;
 use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use scx_num::wrap_angle;
 use scx_nurbs::{KnotVector, NurbsCurve};
 
-use crate::cert::{IP, Iv};
-use crate::contact::{Contact, Shape, point_apart};
+use crate::cert::IP;
+use crate::contact::{Contact, Shape, Zone, point_apart};
 use crate::cross::CrossError;
 use crate::error::LoopId;
 use crate::loop_corner::circles_cross;
 use crate::loop_crossing::{LoopCrossing, loop_crossing};
 use crate::nurbs_segments::{NurbsSegmentsError, nurbs_segments};
-use crate::region::{Pending, check_numbers, contacts_until};
+use crate::region::{Pending, Walls, check_numbers, contacts_until};
 use crate::segment::Segment;
 use crate::sketch_geom::Circle;
 
@@ -346,7 +346,13 @@ fn folded(
             .map_err(LoopOffsetError::Exhausted)?;
         stop.check().map_err(|_| LoopOffsetError::Stopped)
     };
-    let near = contacts_until(core::slice::from_ref(&whole), zone, &[], || spend(1))?;
+    let near = contacts_until(
+        core::slice::from_ref(&whole),
+        zone,
+        Walls::Closed,
+        &[],
+        || spend(1),
+    )?;
     let flat = &whole.segments;
     let mut closed = flat.clone();
     for (s, next) in flat.iter().zip(flat.iter().cycle().skip(1)) {
@@ -361,10 +367,10 @@ fn folded(
     let (area, rounding) = crate::winding::signed_area(&closed);
     let wrong =
         |w: i64| w.abs() > 1 || (w == 1 && area < -rounding) || (w == -1 && area > rounding);
-    let zone_iv = Iv::exact(zone);
+    let sharp = Zone::sharp(zone);
     let clear = |q: Point2| {
         let at = IP::exact(q);
-        let apart = |s: &Segment| point_apart(at, &Shape::new(s), zone_iv) == Verdict::Yes;
+        let apart = |s: &Segment| point_apart(at, &Shape::new(s), &sharp) == Verdict::Yes;
         closed.iter().all(apart)
     };
     let beside = zone * (1.0 + 1.0 / 1024.0);
@@ -476,17 +482,6 @@ fn angle(c: Point2, p: Point2) -> f64 {
     fmath::atan2(p.y - c.y, p.x - c.x)
 }
 
-/// `x` wrapped into `(-π, π]`.
-fn wrapped(x: f64) -> f64 {
-    let mut y = x % TAU;
-    if y > core::f64::consts::PI {
-        y -= TAU;
-    } else if y <= -core::f64::consts::PI {
-        y += TAU;
-    }
-    y
-}
-
 /// The least sweep a moved arc keeps (the pin's `1e-9`).
 const LEAST_SWEEP: f64 = 1e-9;
 
@@ -548,8 +543,8 @@ fn arc_loop(segs: &[Segment], d: f64, res: Resolution) -> Result<Vec<Segment>, L
         .map(|(s, &(c, _, sense, a, b))| {
             // the same turning sense: the old sweep plus how far each end moved round
             let old = crate::general::sweep(angle(c, s.start()), angle(c, s.end()), sense);
-            let ds = wrapped(angle(c, a) - angle(c, s.start()));
-            let de = wrapped(angle(c, b) - angle(c, s.end()));
+            let ds = wrap_angle(angle(c, a) - angle(c, s.start()));
+            let de = wrap_angle(angle(c, b) - angle(c, s.end()));
             let new = old + de - ds;
             if new * old <= 0.0 || new.abs() < LEAST_SWEEP {
                 return Err(LoopOffsetError::Closes);

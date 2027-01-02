@@ -14,6 +14,7 @@
 //! answer the same question; the point itself may differ.
 
 use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
 use scx_num::frame::Sense;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
@@ -121,16 +122,42 @@ impl FaceRecord {
     pub fn inner_uvs(&self) -> Vec<Point2> {
         DENSITIES
             .into_iter()
-            .map(|n| {
-                let mut uvs = Vec::new();
-                scan_each(self, n, &SCANS_ACROSS, |uv| {
-                    uvs.push(uv);
-                    false
-                });
-                uvs
-            })
+            .map(|n| self.inner_uvs_at(n))
             .find(|uvs| !uvs.is_empty())
             .unwrap_or_default()
+    }
+
+    /// [`FaceRecord::inner_uvs`] at one of the sampling densities.
+    fn inner_uvs_at(&self, samples: usize) -> Vec<Point2> {
+        let mut uvs = Vec::new();
+        scan_each(self, samples, &SCANS_ACROSS, |uv| {
+            uvs.push(uv);
+            false
+        });
+        uvs
+    }
+
+    /// [`FaceRecord::inner_uvs`] for a caller that pays for it or may stop it, as
+    /// [`FaceRecord::inner_uv_by`] is for the first of the points: `charge` is told before each
+    /// sampling density one unit for each [`SAMPLES`] samples of the loops' uses and each scan
+    /// line they are held against. The answer is the same.
+    ///
+    /// # Errors
+    ///
+    /// The one `charge` gives, which ends the look.
+    pub fn inner_uvs_by<E>(
+        &self,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<Point2>, E> {
+        let uses: usize = self.loops.iter().map(|l| l.uses.len()).sum();
+        for n in DENSITIES {
+            charge((uses * (n / SAMPLES) * 2 * SCANS_ACROSS.len()) as u64)?;
+            let uvs = self.inner_uvs_at(n);
+            if !uvs.is_empty() {
+                return Ok(uvs);
+            }
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -281,15 +308,10 @@ fn scan_runs(
     mut take: impl FnMut(Point2) -> bool,
 ) {
     let rings: Vec<Vec<Point2>> = face.loops.iter().map(|lp| ring_of(lp, samples)).collect();
-    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
-    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in rings.iter().flatten() {
-        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
-    if !(lo.x <= hi.x && lo.y <= hi.y) {
+    let Some(over) = Extent2d::hull(rings.iter().flatten().copied()) else {
         return;
-    }
+    };
+    let (lo, hi) = (over.min(), over.max());
     for across in [false, true] {
         for &f in scans {
             let mut hits = Vec::new();

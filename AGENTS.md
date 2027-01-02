@@ -4,6 +4,19 @@ Start with the [project notes](docs/README.md). Follow the reading order there
 for decisions, status and research. Use the [architecture](docs/01-architecture.md)
 and [testing guide](docs/02-testing.md) for the crates you change.
 
+## Use a frontier model
+
+SCX is complicated CAD geometry. If you work on it with an AI model, only use a frontier
+model of the higher level, such as Claude Opus, Gemini Neon or GPT Astra 6.3. Don't use a
+smaller or faster model, and don't hand part of the work to one through a subagent.
+
+A mistake in this code often gives a solid that looks right and is slightly wrong, with no
+error. A weaker model can write such a change, and pass its own tests with it, without
+noticing.
+
+If you are an agent running on a smaller model, stop before you change anything, and tell
+the person you work for.
+
 ## Ask when something is unclear
 
 If you don't know how something should be implemented, or which of two behaviours
@@ -35,11 +48,54 @@ another cut will meet it. Make the operation work through the seam, and test the
 the seam in several places. The full rule is in the
 [conventions](docs/07-conventions.md#3-parameter-domains), rule 5.
 
-## Shared helpers (`scx-base`)
+## Shared helpers
 
-Before writing a general non-numeric helper, check `crates/scx-base`. If you
-find yourself writing the same helper a second time across unrelated crates,
-move it to `scx-base` with thorough tests when it meets all four rules:
+### Look before you write one
+
+Before you write a function, a type or a mechanism that isn't special to your
+change, see whether it exists:
+
+1. in the crate you are in
+2. in the crates it depends on, nearest first: the [API index](docs/11-api.md)
+   leads to every public item of each
+3. as a private function in another crate. Search for what it does (the loop, the
+   formula, the words of its doc comment), not only for the name you would give it
+
+If one does nearly what you need, find out whether the difference is meant. If it
+is, say so in a comment at yours. If it isn't, use the one that is there. If you
+can't tell, ask.
+
+Some copies are meant, and stay: each feature family carries the frame it needs
+([conventions](docs/07-conventions.md) §10), and a reference in `scx-testkit` stands
+apart from the library it checks.
+
+### Put it where it makes sense, not as low as it can go
+
+A helper that more than one crate needs belongs in the lowest crate that
+
+- knows every type it takes, without a new dependency
+- can be reached by each crate that uses it
+- has it as part of its subject ([architecture](docs/01-architecture.md) §1.1)
+
+| It is about | Its home |
+|---|---|
+| indices, keys, hashes, errors | `scx-base`, by the four rules below |
+| numbers, vectors, boxes, intervals | `scx-num`; an algorithm over them `scx-algo` |
+| curves, surfaces, plane regions | `scx-curve`, `scx-surface`, `scx-planar` |
+| the faces, edges and shells of a body | `scx-brep` |
+| a question about a finished body | `scx-bodyq`; its volume and signs `scx-mass` |
+| one operation or feature | that crate, written once and not public |
+
+So what `scx-blend` and `scx-local` both need often belongs in `scx-bodyq` or
+`scx-brep`, not in `scx-num` or `scx-base`. What only `scx-blend` uses stays there.
+
+If you need a helper a second time, move it and use it in both places, with its
+tests. If that is too much for your pull request, open an issue that names both
+places.
+
+### What goes in `scx-base`
+
+A helper goes there when it meets all four rules:
 
 - no geometry, tolerances or numerics
 - depends on nothing else in the workspace
@@ -62,9 +118,13 @@ out of the queue even when every CI check passes.
    any limitations and any prerequisite PRs. Choose **Ready for review** on
    GitHub or run `gh pr ready <number>`. If the author asked to keep it in
    draft, leave it there.
-3. For a stack, mark the base ready first, then each completed dependent PR.
+3. Say in the PR description which AI models were used to make the change, with their
+   versions, and what each one did, such as writing the code, the tests or a review. Count
+   subagents too. If no model was used, say so. Every PR needs this, drafts included; keep
+   it up to date when a later push uses another model.
+4. For a stack, mark the base ready first, then each completed dependent PR.
    They can all enter review together. The maintainers land the base first.
-4. Confirm the handoff with `gh pr view <number> --json state,isDraft,url`.
+5. Confirm the handoff with `gh pr view <number> --json state,isDraft,url`.
    Expect `OPEN` and `isDraft: false` for a PR awaiting review.
 
 Maintainers integrate your change with their current main on a landing branch

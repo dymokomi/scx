@@ -25,7 +25,9 @@ use scx_curve::{
     OnChart, Parabola, Parabola2, ParamShift,
 };
 use scx_num::Length;
+use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
+use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Frame2, FrameAxis, FrameError, Sense};
@@ -1490,12 +1492,26 @@ fn the_halves_of_a_cut_beside_a_pole_are_saved_with_one_curve() {
     }
 }
 
+/// A curve scaled by 1.25, its points and its homogeneous points each as stored: neither gives the other
+/// back, so it is not written. With its points made the quotients it is the same curve, and is.
 #[test]
-fn a_value_no_constructor_builds_is_not_written() {
-    // Every edit keeps one relation between `P` and `w P`; a mixed value cannot be built
-    // through the public API, so the write refusal is checked by its cause's kind only.
+fn a_curve_whose_points_rounded_apart_is_not_written() {
+    let knots = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let c = NurbsCurve::new(knots, vec![[0.9, 0.1], [1.1, 0.7]], Some(vec![0.3, 0.7])).unwrap();
+    round_trip(&c);
+    round_trip(&c.scaled([-2.0, 0.5]).unwrap());
+    let apart = c.scaled([1.25, 0.75]).unwrap();
     let cause = WriteCause::MixedRational { record: "nurbs" };
+    assert_eq!(apart.put(&mut Writer::new()).unwrap_err().cause, cause);
+    assert_eq!(apart.put(&mut TextWriter::new()).unwrap_err().cause, cause);
     assert_eq!(cause.name(), "mixed_rational");
+    let whole = NurbsCurve::from_homogeneous(
+        apart.knot_vector().clone(),
+        apart.weighted_points().unwrap().to_vec(),
+        apart.weights().unwrap().to_vec(),
+    )
+    .unwrap();
+    round_trip(&whole);
 }
 
 #[test]
@@ -1669,21 +1685,75 @@ fn a_nets_canal_survives_its_record_proved_again_on_read() {
     );
 }
 
+/// `t`, a net's text, with the radius of its canal written as `radius`: the last word before the
+/// net's own form (the spine's stands before it).
+fn with_canal_radius(t: &str, radius: &str) -> String {
+    let heads = ["polynomial", "points", "homogeneous"];
+    let head = heads.iter().filter_map(|h| t.rfind(h)).max().unwrap();
+    let words = t[..head].trim_end();
+    let last = words.rfind(char::is_whitespace).unwrap() + 1;
+    assert_eq!(&words[last..], "3");
+    format!("{}{radius}{}", &t[..last], &t[words.len()..])
+}
+
+/// The proof is paid from the reader's budget and ended by its stop. The read ends with it then: the
+/// net isn't handed on without its canal, as one that is off it would be.
+#[test]
+fn a_nets_canal_is_proved_again_within_the_readers_budget() {
+    let net = canal_net();
+    let bytes = bin(&net);
+    let read = |limit: u64, stop: &Stop| {
+        let mut r = Reader::new(&bytes).within(Budget::new(limit), stop);
+        let back = NurbsSurface::<3>::take(&mut r);
+        (back, r.work().0.used())
+    };
+    let (go, set) = (Stop::new(), Stop::new());
+    set.set();
+    let (back, used) = read(u64::MAX, &go);
+    assert_eq!(back.unwrap().canal(), net.canal());
+    assert!(used > 0);
+    assert_eq!(read(used, &go).0.unwrap().canal(), net.canal());
+    let e = read(used - 1, &go).0.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Exhausted, "{e:?}");
+    let e = read(u64::MAX, &set).0.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled, "{e:?}");
+
+    // a claim refused before its proof starts is dropped, and a stop or a spent budget ends that
+    // read too: a spine that is not clamped, and a radius of zero
+    let text = txt(&net);
+    let claim = text.find("canal").unwrap();
+    let word = |from: usize| {
+        let at = from + text[from..].find(|c: char| !c.is_whitespace()).unwrap();
+        at..at + text[at..].find(char::is_whitespace).unwrap()
+    };
+    // the first knot is the word after the count of twelve
+    let mut count = word(claim);
+    while &text[count.clone()] != "12" {
+        count = word(count.end);
+    }
+    let knot = word(count.end);
+    assert_eq!(&text[knot.clone()], "0");
+    let loose = format!("{}-1{}", &text[..knot.start], &text[knot.end..]);
+    let flat = with_canal_radius(&text, "0");
+    for text in [loose, flat] {
+        let read = |limit: u64, stop: &Stop| {
+            let mut r = TextReader::new(&text).within(Budget::new(limit), stop);
+            NurbsSurface::<3>::take(&mut r)
+        };
+        let back = read(u64::MAX, &go).unwrap();
+        assert!(back.canal().is_none() && back == net, "{text}");
+        let e = read(u64::MAX, &set).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Cancelled, "{e:?}");
+        let e = read(0, &go).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Exhausted, "{e:?}");
+    }
+}
+
 #[test]
 fn a_canal_the_net_is_off_is_dropped_on_read_and_the_net_kept() {
     let net = canal_net();
     let t = txt(&net);
-    // the radius is the last word before the form's head: make it 3.5
-    let at = t.find("canal").unwrap();
-    let head = at
-        + ["polynomial", "points", "homogeneous"]
-            .iter()
-            .filter_map(|h| t[at..].find(h))
-            .min()
-            .unwrap();
-    let words = t[..head].trim_end();
-    let last = words.rfind(char::is_whitespace).unwrap() + 1;
-    let bad = format!("{}3.5{}", &t[..last], &t[words.len()..]);
+    let bad = with_canal_radius(&t, "3.5");
     assert_ne!(bad, t);
     let back = from_txt::<NurbsSurface<3>>(&bad).unwrap();
     assert!(back.canal().is_none());

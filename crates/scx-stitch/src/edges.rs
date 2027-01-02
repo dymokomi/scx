@@ -45,9 +45,11 @@ use crate::error::{
     EdgePending, StitchDefect, StitchError, StitchRefusal, StitchUnsupported, too_large,
 };
 use crate::points::Item;
-use crate::report::{Joined, Left, Split};
+use crate::report::{Joined, Left, Split, Want};
 use crate::stitch::{Build, Index, Seam};
 
+pub(crate) mod bodies;
+mod nearer;
 mod wide;
 
 use wide::{Meter, Wide, WideCut, choose};
@@ -1167,6 +1169,14 @@ impl<'a> Build<'a> {
                 if e.ends.contains(&v) || node.sheets.contains(&e.sheet) {
                     continue;
                 }
+                // a vertex is of one body's sheets, and cuts no other's edge
+                if node
+                    .sheets
+                    .first()
+                    .is_some_and(|&s| !self.one_body(s, e.sheet))
+                {
+                    continue;
+                }
                 if slot.is_empty() {
                     tested += 1;
                 }
@@ -1664,6 +1674,15 @@ impl<'a> Build<'a> {
             }
         }
         let crowds = self.crowds(&maybe, &tests, edges, pieces, doc, budget, stop)?;
+        if let Some(want) = self.ask_bodies {
+            let zone = doc.resolution().zone().mm();
+            self.bodies =
+                self.bodies(&maybe, &tests, &crowds, edges, pieces, zone, budget, stop)?;
+            // the lines stay open in this stitch, which such a caller would refuse
+            if self.bodies.is_some() && want == Want::Solid {
+                return Ok((Vec::new(), left));
+            }
+        }
         // The same tests on the same curves decide the same joins as before the vertices were
         // merged ([`Build::seams_joined`]): anything else would leave a sheet half sewn.
         if owed.is_some_and(|o| o != joined_pairs(&tests, &maybe, &crowds)) {
@@ -2125,10 +2144,19 @@ impl<'a> Build<'a> {
                     .collect(),
                 // The pin's `create_uv_trim_curve`: where the kept curve has no exact
                 // trim curve on the face, it is fitted (`surface_drop_curve`), here as
-                // the fitting writer fits one (BR9), its certified gap the bound.
+                // the fitting writer fits one (BR9), its certified gap the bound. It stands off
+                // the face by as much as the join proved, which may be past its own record
+                // (a circle on a wall whose foot is a closed spline beside it, PF12940).
                 Err(PcurveWriteError::NeedsFit { .. } | PcurveWriteError::OffSurface { .. }) => {
                     self.draft
-                        .write_pcurves_fitting(f, &doc, Proofs::Prove, budget, stop)
+                        .write_pcurves_fitting_within(
+                            f,
+                            (s, Length::from_mm(near)),
+                            &doc,
+                            Proofs::Prove,
+                            budget,
+                            stop,
+                        )
                         .map_err(|cause| match cause {
                             PcurveWriteError::Fit {
                                 cause: FitCause::Exhausted(spent),

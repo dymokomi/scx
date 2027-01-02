@@ -38,35 +38,38 @@ use scx_num::error::ErrorKind;
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
-use scx_num::vector3d::{Point3, Vec3};
+use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_p21::error::{EntityCause, InvalidValue};
 use scx_p21::part42::geom::{Axis1, Placement, Solid, Swept};
 use scx_p21::part42::read::Reader;
-use scx_p21::product::{BodyKind, body_kind};
+use scx_p21::product::{BodyKind, body_kind, body_of};
 use scx_p21::{Exchange, P21Error};
 use scx_planar::CurveRegion;
 
 use crate::assemble::Assembled;
 use crate::curves::near;
-use crate::geom::bounded::Drawn;
-use crate::geom::{default_ref, frame};
+use crate::geom::bounded::{Drawn, Refined};
+use crate::geom::{default_ref, frame, point, vec};
 use crate::import::{BuildError, Note, SourceSolid};
 use crate::units::Resolved;
-use crate::{ImportedBody, ShellPlan, SolidOrSheet};
+use crate::{ImportedBody, Numbering, ShellPlan, SolidOrSheet};
 use area::Area;
 pub(crate) use area::ahead;
 use disc::Disc;
 use touch::{Axis, Near, Touch};
 use tree::Count;
-pub(crate) use tree::{ByFaces, ENTRIES, Met};
+pub(crate) use tree::{ByFaces, ENTRIES, Listed, Met};
 pub use tree::{MAX_TREE_DEPTH, MAX_TREE_NODES, MAX_TREE_WORK};
 
 /// What a body is planned as: what it is, and its shells.
 type Planned = (SolidOrSheet, Vec<ShellPlan>);
 
+/// What a solid by its construction is planned as, and whether a swept disc stands in its tree.
+type PlannedTree = Result<(Planned, bool), P21Error>;
+
 /// Whether the body `#id` is given by its construction.
 pub(crate) fn is_constructed(ex: &Exchange, id: u64) -> bool {
-    let kind = ex.get(id).and_then(|e| body_kind(e.name()));
+    let kind = ex.get(id).and_then(body_of);
     kind.is_some_and(BodyKind::is_constructed)
 }
 
@@ -215,21 +218,68 @@ fn planned(
 }
 
 /// What the solid `#id` is planned as where [`tree::read()`] reads it: a solid of no shells, as the
-/// build reads it again; and whether a swept disc stands in it. `met` has the nodes of the file's
-/// trees read before.
+/// build reads it again; and whether a swept disc stands in its tree. `met` has the nodes of the
+/// file's trees read before.
 ///
 /// # Errors
 ///
 /// As [`tree::read()`].
-pub(crate) fn plan(
-    ex: &Exchange,
-    id: u64,
-    context: &Resolved,
-    met: &mut Met,
-) -> Result<(Planned, bool), P21Error> {
+pub(crate) fn plan(ex: &Exchange, id: u64, context: &Resolved, met: &mut Met) -> PlannedTree {
     let mut count = Count::of_file(id, met);
     let tree = tree::read(ex, id, context, &mut count)?;
     Ok(((SolidOrSheet::Solid, Vec::new()), tree.has_disc()))
+}
+
+/// The trees of a file as they are read now and as 0.8.0 read them: it took each instance of several
+/// types for its first alone, the solid and the nodes of its tree.
+///
+/// What is read again in all of the trees has a limit, so whether 0.8.0 read one hangs on all it had
+/// read before, the refused ones as far as it went. The two counts are one up to the first tree in
+/// which they may differ; from there each has its own.
+#[derive(Default)]
+pub(crate) struct Trees {
+    met: Met,
+    /// The count of 0.8.0, once it is not `met`.
+    by_first: Option<Met>,
+}
+
+impl Trees {
+    /// [`plan()`] of `#id`, of `kind`, or none where that is no solid by its construction; and under
+    /// [`Numbering::V0_8`] whether 0.8.0 read it as one, and if so whether a swept disc stands in it.
+    // perf: under `V0_8` a tree is planned twice from the first one on that has a node of several
+    // types that may be read otherwise. The second plan has the limits of the first; the caller is
+    // not charged for it, and it asks for no stop.
+    pub(crate) fn plan(
+        &mut self,
+        ex: &Exchange,
+        (id, kind): (u64, BodyKind),
+        context: &Resolved,
+        numbering: Numbering,
+    ) -> (Option<PlannedTree>, Option<bool>) {
+        let now = kind
+            .is_constructed()
+            .then(|| plan(ex, id, context, &mut self.met));
+        let first = ex.get(id).and_then(|e| body_kind(e.name()));
+        if numbering != Numbering::V0_8 || !first.is_some_and(BodyKind::is_constructed) {
+            return (now, None);
+        }
+        if self.by_first.is_none() {
+            let before = match &now {
+                Some(read) if !self.met.has_several_types() => {
+                    let has_disc = read.as_ref().ok().map(|(_, has_disc)| *has_disc);
+                    return (now, has_disc);
+                }
+                Some(_) => self.met.before_last(),
+                None => self.met.clone(),
+            };
+            self.by_first = Some(before);
+        }
+        let once = self.by_first.as_mut().and_then(|met| {
+            let tree = tree::read(ex, id, context, &mut Count::of_first(id, met));
+            Some(tree.ok()?.has_disc())
+        });
+        (now, once)
+    }
 }
 
 /// The body of `body`, a solid given by its construction, on what is left of `work`, and what of
@@ -299,6 +349,52 @@ pub(crate) fn sweep_profile(
     Some(made.ok()?.body)
 }
 
+/// A sweep whose records are in the file, by the numbers they have.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Swung {
+    /// The plane of the profile. The y axis is the one it is turned about, if it is.
+    pub frame: Frame,
+    pub way: Way,
+}
+
+/// How far the profile is swept.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Way {
+    Along {
+        direction: UnitVec3,
+        depth: f64,
+    },
+    About {
+        /// 1 where the profile is on the side of the axis that x points to, and -1 on the other.
+        side: f64,
+        angle: f64,
+    },
+}
+
+/// How `solid`, the one sweep of the section `ex`, sweeps its profile in the plane of `frame`.
+fn way(ex: &Exchange, solid: &Solid, frame: &Frame, reader: &Reader) -> Option<Way> {
+    match *solid {
+        Solid::Extruded {
+            direction, depth, ..
+        } => Some(Way::Along {
+            direction: vec(direction).normalized()?,
+            depth,
+        }),
+        Solid::Revolved { angle, .. } => {
+            let corners = ex.instances().filter(|(_, e)| e.name() == "VERTEX_POINT");
+            let out = corners.filter_map(|(_, e)| {
+                let at = reader.point(e.params().get(1)?.as_ref_id()?).ok()?;
+                Some((point(at) - frame.origin()).dot(frame.x().as_vec()))
+            });
+            // It may touch the axis, but is not on both sides.
+            let far = out.max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+            let side = 1.0_f64.copysign(far);
+            Some(Way::About { side, angle })
+        }
+        _ => None,
+    }
+}
+
 /// Rebuild the writer's swept face in the output context, just as on import.
 pub(crate) fn rebuild_sweep(
     ex: &Exchange,
@@ -306,7 +402,7 @@ pub(crate) fn rebuild_sweep(
     uncertainty: f64,
     cx: &mut Cx<'_>,
     work: &mut Budget,
-) -> Option<Brep> {
+) -> Option<(Brep, Swung)> {
     let mut context =
         crate::units::resolve(ex, None, Some(scx_p21::units::Units::default())).ok()?;
     context.uncertainty = crate::Uncertainty::Stated(uncertainty);
@@ -317,11 +413,71 @@ pub(crate) fn rebuild_sweep(
     let mut count = Count::for_build(id, &mut met, &stopped, work);
     ahead(ex, id, &mut |entries| count.charge(entries)).ok()?;
     let mut plan = planned(ex, id, &solid, &mut reader, &context, &mut count).ok()?;
-    if let Plan::Extruded(area, _) | Plan::Revolved(area, ..) = &mut plan {
-        area.priced = true;
-    }
+    let (Plan::Extruded(area, _) | Plan::Revolved(area, ..)) = &mut plan else {
+        return None;
+    };
+    area.priced = true;
+    let (frame, way) = (area.frame, way(ex, &solid, &area.frame, &reader)?);
     let (body, notes) = made(ex, id, plan, &context, cx, work).ok()?;
-    notes.is_empty().then_some(body)
+    notes.is_empty().then_some((body, Swung { frame, way }))
+}
+
+/// The nodes of the tree or the copy `source`, each after those it is made of, on what is left of
+/// `work`. As in [`sweep_profile`] a trial is one more read of the file, which pays for all that it
+/// looks at before it does.
+pub(crate) fn listed(
+    ex: &Exchange,
+    source: SourceSolid,
+    context: &Resolved,
+    cx: &Cx<'_>,
+    work: &mut Budget,
+) -> Option<Vec<Listed>> {
+    // The first look-up would go through the whole file and sort it, unpaid and unstopped.
+    if !ex.sections.is_indexed() {
+        return None;
+    }
+    let solid = Reader::new(ex, context.units).solid(source.entity).ok()?;
+    if solid != source.solid {
+        return None;
+    }
+    let mut met = Met::default();
+    let stopped = || cx.stop.is_set();
+    let mut count = Count::for_build(source.entity, &mut met, &stopped, work);
+    ahead(ex, source.entity, &mut |entries| count.charge(entries)).ok()?;
+    tree::listed(ex, source.entity, context, &mut count).ok()
+}
+
+/// Rebuild the writer's candidate tree or copy in the output context, just as on import. It has no
+/// solid by its faces.
+pub(crate) fn rebuild_tree(
+    ex: &Exchange,
+    id: u64,
+    uncertainty: f64,
+    cx: &mut Cx<'_>,
+    work: &mut Budget,
+) -> Option<Brep> {
+    let units = Some(scx_p21::units::Units::default());
+    let mut context = crate::units::resolve(ex, None, units).ok()?;
+    context.uncertainty = crate::Uncertainty::Stated(uncertainty);
+    let body = ImportedBody {
+        entity: id,
+        number: ImportedBody::UNNUMBERED,
+        name: String::new(),
+        kind: SolidOrSheet::Solid,
+        representation: None,
+        context,
+        shells: Vec::new(),
+        proved_to: crate::ProvedTo::default(),
+        source: std::sync::Arc::default(),
+    };
+    let stopped = || cx.stop.is_set();
+    let mut met = Met::default();
+    let mut count = Count::for_build(id, &mut met, &stopped, work);
+    ahead(ex, id, &mut |entries| count.charge(entries)).ok()?;
+    let tree = tree::read_again(ex, &body, &stopped, work).ok()?.priced();
+    let by_faces: ByFaces = |ex, body, cx, _| crate::build(ex, body, cx);
+    let (made, parts) = tree::build(ex, &body, tree, by_faces, cx, work).ok()?;
+    parts.notes.is_empty().then_some(made)
 }
 
 /// Rebuild the writer's candidate primitive by the same rules as an import. Its records
@@ -373,11 +529,13 @@ fn made(
             cx.metered(work, |cx| primitive(of, cx))
         }
         Plan::Extruded(area, by) => {
-            let (region, _) = area.region(ex, context, cx, work)?;
+            let (region, pieces) = area.region(ex, context, cx, work)?;
+            notes.extend(Refined::notes(node, pieces.iter().map(|d| &d.written)));
             cx.metered(work, |cx| extruded(&region, &area.frame, by, cx))
         }
         Plan::Revolved(area, angle, written) => {
             let (region, pieces) = area.region(ex, context, cx, work)?;
+            notes.extend(Refined::notes(node, pieces.iter().map(|d| &d.written)));
             let reach = Area::reach(&region, cx.stop, work)?;
             let off = area.off_plane(reach);
             if off.is_nan() || off > near(context) {

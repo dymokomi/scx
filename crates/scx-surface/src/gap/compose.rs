@@ -68,14 +68,14 @@ use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use super::nurbs::{PcurveOnNurbs, kept_to};
 use super::{Aim, Bracket, Field, Short, norm};
 
-/// The largest degree a difference of two surfaces or a bound on a torus is composed at
-/// ([`super::sheet`], [`super::chart`]).
-pub(super) const MOST: usize = 40;
+/// The largest degree of the composed difference: the last one whose every binomial is an exact
+/// double ([`binomial`]: `C(56, 28)` is under `2^53`, `C(57, 28)` past it). A quintic edge on a
+/// net of degrees 3 and 7, a mitre of two rounds that match curvature, takes 55.
+pub(super) const MOST: usize = 56;
 
-/// The largest degree of the composed difference of a pcurve's image and its edge. A cubic pcurve
-/// along the end of a round of degree 3 by 8, under a patch's edge of degree 12, takes 45. Every
-/// binomial up to here is a double.
-const LONGEST: usize = 48;
+/// The largest degree at which an edge on a torus's own chart and two sheets' difference are
+/// composed: what they cost past it against the search was not measured.
+pub(super) const MOST_ELSEWHERE: usize = 40;
 
 /// The most cells of the surface one piece is composed over.
 const CELLS: usize = 4;
@@ -104,15 +104,15 @@ fn one() -> Ivl {
 /// ends, and at the last only as a ratio of two coefficients of one degree, where it cancels.
 #[derive(Clone, Copy)]
 pub(super) struct Scaled {
-    c: [Ivl; LONGEST + 1],
+    c: [Ivl; MOST + 1],
     len: usize,
 }
 
 impl Scaled {
     /// The zero of degree `len - 1`.
     fn zero(len: usize) -> Option<Self> {
-        (1..=LONGEST + 1).contains(&len).then_some(Self {
-            c: [Ivl::default(); LONGEST + 1],
+        (1..=MOST + 1).contains(&len).then_some(Self {
+            c: [Ivl::default(); MOST + 1],
             len,
         })
     }
@@ -1113,7 +1113,7 @@ impl PcurveOnCells<'_> {
     /// Whether the edge has a closed form at all: the curve a line, a circle, an ellipse or a
     /// NURBS curve, the pcurve a line, a NURBS curve whose weights are within [`SPREAD`]
     /// of each other or a plane's chart of a line or a NURBS curve ([`on_plane`]), and the difference of no
-    /// more than degree [`LONGEST`]. Asked once an edge, so an edge of any other kind builds no
+    /// more than degree [`MOST`]. Asked once an edge, so an edge of any other kind builds no
     /// piece only to drop it.
     pub(super) fn composes(&self) -> bool {
         let curve = match self.0.curve {
@@ -1134,7 +1134,7 @@ impl PcurveOnCells<'_> {
             _ => return false,
         };
         let surface = self.0.n.degree(ParamAxis::U) + self.0.n.degree(ParamAxis::V);
-        pcurve * surface + curve <= LONGEST
+        pcurve * surface + curve <= MOST
     }
 
     /// The largest gap over the pieces between consecutive `cuts`, to `aim`: cut at every

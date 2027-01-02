@@ -212,7 +212,7 @@ use scx_num::domain::ParamDomain;
 use scx_num::eft::two_sum;
 use scx_num::expansion::Expansion;
 use scx_num::extent2d::Extent2d;
-use scx_num::extent3d::Extent3d;
+use scx_num::extent3d::{Extent3d, Hull3d};
 use scx_num::fmath;
 use scx_num::interval::Ivl;
 use scx_num::invert::{Foot, Inversion};
@@ -276,20 +276,6 @@ const FLOOR_CUT_DEPTH: u32 = 8;
 /// The most parts of the field side's face tried to prove one rim contact's zeros off it
 /// ([`zeros_miss`]). A work cap only: past it the zeros are not proved off.
 const MISS_PARTS: u32 = 4096;
-
-/// A box grown by `r` on every side, rounded outward.
-pub(super) fn grow(b: &Extent3d, r: f64) -> Option<Extent3d> {
-    let dn = |x: f64| (Ivl::from(x) - Ivl::from(r)).lo;
-    let upp = |x: f64| (Ivl::from(x) + Ivl::from(r)).hi;
-    Extent3d::from_bounds(
-        dn(b.x_min()),
-        dn(b.y_min()),
-        dn(b.z_min()),
-        upp(b.x_max()),
-        upp(b.y_max()),
-        upp(b.z_max()),
-    )
-}
 
 fn unresolved(b: &Extent3d) -> SsiError {
     SsiError::Unresolved {
@@ -380,7 +366,7 @@ pub(super) fn bounds(form: &Implicit, bbox: &Extent3d, net: &Net, tol: f64) -> O
 /// proof's room.
 fn reached(form: &Implicit, bbox: &Extent3d, delta: f64, tol: f64) -> Option<(Extent3d, f64, f64)> {
     let pre = up(tol + delta);
-    let wide = grow(bbox, 4.0 * pre)?;
+    let wide = bbox.grown(4.0 * pre)?;
     let shift = form.shift(form.reach(&wide));
     (shift <= pre).then(|| (wide, shift, up(pre + shift)))
 }
@@ -582,7 +568,10 @@ pub(super) fn leans(
         return false;
     };
     let least = PARALLEL_ANGLE_RAD + half;
-    let Some(wide) = grow(bbox, tol).filter(|_| least < core::f64::consts::FRAC_PI_2) else {
+    let Some(wide) = bbox
+        .grown(tol)
+        .filter(|_| least < core::f64::consts::FRAC_PI_2)
+    else {
         return false;
     };
     let grad = form.grad(Vec3::new(
@@ -1763,7 +1752,8 @@ impl FieldRules<'_> {
         let reach = (rho * k).hi;
         let p = self.ns.point(to_uv(y));
         let zeros = |r: f64| {
-            grow(&Extent3d::from_corners(p, p)?, up(r + self.tol * ROUNDING))
+            Extent3d::from_corners(p, p)?
+                .grown(up(r + self.tol * ROUNDING))
                 .and_then(|z| z.intersect(*bbox))
         };
         // A strictly signed derivative puts the least point outside the square, so halving
@@ -2038,11 +2028,9 @@ impl FieldRules<'_> {
             let p = self.ns.point(at);
             let zeros = (!empty)
                 .then(|| {
-                    grow(
-                        &Extent3d::from_corners(p, p)?,
-                        up(reach + self.tol * ROUNDING),
-                    )
-                    .and_then(|z| z.intersect(*bbox))
+                    Extent3d::from_corners(p, p)?
+                        .grown(up(reach + self.tol * ROUNDING))
+                        .and_then(|z| z.intersect(*bbox))
                 })
                 .flatten();
             let near = |wide| Near {
@@ -2144,11 +2132,9 @@ impl FieldRules<'_> {
                 lerp(uv.y_min(), uv.y_max(), y[1]),
             );
             let p = self.ns.point(at);
-            let zeros = grow(
-                &Extent3d::from_corners(p, p)?,
-                up(reach + self.tol * ROUNDING),
-            )
-            .and_then(|z| z.intersect(*bbox));
+            let zeros = Extent3d::from_corners(p, p)?
+                .grown(up(reach + self.tol * ROUNDING))
+                .and_then(|z| z.intersect(*bbox));
             let near = |wide| Near {
                 claim: Claim::Contact,
                 rect: *uv,
@@ -2257,12 +2243,7 @@ impl FieldRules<'_> {
         if out.is_empty() && self.field_slack > 0.0 {
             let r = self.field_slack;
             let fe = self.fe;
-            if let Some(grown) = Extent2d::from_bounds(
-                fe.x_min() - r,
-                fe.y_min() - r,
-                fe.x_max() + r,
-                fe.y_max() + r,
-            ) {
+            if let Some(grown) = fe.expanded(r) {
                 for &du in &su {
                     for &dv in &sv {
                         let clipped = clip_rect(&moved(du, dv), &grown);
@@ -3060,16 +3041,7 @@ impl Out<'_> {
                 hi = mid;
             }
         }
-        let d = b.p - a.p;
-        let dd = d.dot(d);
-        let off = |p: Point3| {
-            let t = if dd > 0.0 {
-                ((p - a.p).dot(d) / dd).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (p - (a.p + d * t)).length()
-        };
+        let off = |p: Point3| scx_num::line::distance_to_segment(p, a.p, b.p);
         if let Some(on) = self.on_rim(&best)
             && off(on.p) <= sag
         {
@@ -4461,16 +4433,10 @@ fn pole_on(
     if !(pu.is_some_and(|p| step > 0.125 * p) || pv.is_some_and(|p| step > 0.125 * p)) {
         return None;
     }
-    let d = b.p - a.p;
-    let dd = d.dot(d);
     let reach = up(a.err.max(b.err) + sag);
     field_poles(out.fs).into_iter().find_map(|pole| {
-        let t = if dd > 0.0 {
-            ((pole.point - a.p).dot(d) / dd).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let dist = (a.p + d * t - pole.point).length();
+        let (near, t) = scx_num::line::nearest_on_segment(pole.point, a.p, b.p);
+        let dist = near.distance(pole.point);
         (dist <= reach).then_some((pole, t, dist))
     })
 }
@@ -5609,7 +5575,7 @@ const RUN_BLOCK: usize = 1024;
 /// The least radius the curve check allows the run through `vs`, as near as its vertices tell: its
 /// box over its length. A unit of work, and the stop polled, for each [`RUN_BLOCK`] of them begun.
 fn least_radius(vs: &[Placed], budget: &mut Budget, stop: &Stop) -> Result<f64, SsiError> {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let mut hull = Hull3d::EMPTY;
     let mut len = 0.0;
     let mut last: Option<Point3> = None;
     for block in vs.chunks(RUN_BLOCK) {
@@ -5618,12 +5584,10 @@ fn least_radius(vs: &[Placed], budget: &mut Budget, stop: &Stop) -> Result<f64, 
         for v in block {
             len += last.map_or(0.0, |p| (v.p - p).length());
             last = Some(v.p);
-            for ((l, h), x) in lo.iter_mut().zip(&mut hi).zip(v.p.to_array()) {
-                (*l, *h) = (l.min(x), h.max(x));
-            }
+            hull.add(v.p);
         }
     }
-    let size = (Point3::from_array(hi) - Point3::from_array(lo)).length();
+    let size = (hull.finish()).map_or(f64::INFINITY, |b| b.size().length());
     Ok(scx_curve::bounded_radius_tol(size, len))
 }
 
@@ -7809,6 +7773,65 @@ pub(super) fn trace_spindles(
     .map(Some)
 }
 
+/// Leaves out each of `chains` that is proved to run on the field side's other part the whole way
+/// ([`super::difference::Difference::runs_on_other_part`]): the form vanishes on both parts of a
+/// spindle torus, and the face is on one. The screen drops such a curve square by square
+/// ([`FieldRules::drops`]) only where a square is small beside the parts' distance, so what the
+/// larger squares read of it was left as a piece with an open end, and the pair refused there.
+/// A chain not proved so stays as it is.
+// perf: each chain of two spindles' crossing pays to find the vertex it is known best at, a unit for
+// 64 of them; one that place tells to be on the other part pays for its chords.
+fn off_other_part(
+    chains: &mut Vec<Chain>,
+    d: &super::difference::Difference,
+    [ox, oy, oz]: [f64; 3],
+    ns: &Surface,
+    tol: f64,
+    work: &mut Meter<'_>,
+) -> Result<(), SsiError> {
+    // The points are evaluated, and moved to the form's origin, to the rounding of their size.
+    let round = |pts: &[Point3]| gamma(64) * largest(pts).max(ox.abs()).max(oy.abs()).max(oz.abs());
+    let place = |p: &Point3| [p.x - ox, p.y - oy, p.z - oz];
+    let mut kept = Vec::with_capacity(chains.len());
+    for c in chains.drain(..) {
+        work.pay(1 + c.verts.len() / 64)?;
+        // The curve passes within each vertex's own bound of it, so the best known one tells its part.
+        let Some(&(uv, by)) = c.verts.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            kept.push(c);
+            continue;
+        };
+        let p = ns.point(uv);
+        let r = round(&[p]);
+        let known = (place(&p), up(by + r));
+        if !d.passes_other_part(known, tol, r) {
+            kept.push(c);
+            continue;
+        }
+        work.pay(c.verts.len())?;
+        let at: Vec<Point3> = c.verts.iter().map(|v| ns.point(v.0)).collect();
+        let r = round(&at);
+        let err = c.verts.iter().fold(0.0_f64, |m, v| m.max(v.1));
+        // The curve is within the sag and the vertices' own bounds of the chords.
+        let reach = up(c.sag + up(err + r));
+        let y: Vec<[f64; 3]> = at.iter().map(place).collect();
+        // Pieces are linked by place, so two of the two parts could be in one chain: it stays.
+        let own = y.iter().zip(&c.verts).any(|(y, v)| {
+            let e = up(v.1 + r);
+            d.on_field_part(y.map(|x| Ivl::from(x) + Ivl::new(-e, e)))
+        });
+        let closing = c.ends.is_none().then(|| y.last().zip(y.first())).flatten();
+        let line: Vec<[[f64; 3]; 2]> = (y.iter().zip(y.iter().skip(1)))
+            .chain(closing)
+            .map(|(p, q)| [*p, *q])
+            .collect();
+        if own || !d.runs_on_other_part(known, &line, reach, tol, r) {
+            kept.push(c);
+        }
+    }
+    *chains = kept;
+    Ok(())
+}
+
 /// The nodes read on a difference form, each at its saddle with the radius of its ball ([`ball`]),
 /// where every one has just the arms its saddle gives it: of the four ways its two branches leave
 /// it, one chain that ends at the node along each that stays in the net side's extent, and none
@@ -8725,9 +8748,13 @@ pub(super) fn traced(
     let sector = fs.sector(fe);
     // The pin's resolution, of the pair's size (the diagonal of both faces' boxes): the band
     // of a valley piece's contact curves of higher order.
-    let contact_res = match (ns.box_over(*ne), fs.box_over(*fe)) {
-        (Some(a), Some(b)) => valley::CONTACT_RES * diagonal(&a.union(b)),
-        _ => 0.0,
+    // Read by a valley piece alone, and then once.
+    let contact_kept = OnceCell::new();
+    let contact_res = || {
+        *contact_kept.get_or_init(|| match (ns.box_over(*ne), fs.box_over(*fe)) {
+            (Some(a), Some(b)) => valley::CONTACT_RES * diagonal(&a.union(b)),
+            _ => 0.0,
+        })
     };
     let pieces: Vec<(Extent2d, Extent3d)> = order.iter().map(|(uv, b, ..)| (*uv, *b)).collect();
     let mut arcs = Vec::new();
@@ -8939,7 +8966,7 @@ pub(super) fn traced(
             rim: *ne,
             j,
             partners: piece.partners.clone(),
-            res: contact_res,
+            res: &contact_res,
         };
         let first = match &undivided {
             Some(g) => valley::piece(&uv, g, &wk, &margins(), None, budget, stop)
@@ -9081,6 +9108,14 @@ pub(super) fn traced(
     let mut chains = if let Some(d) = form.divided() {
         let mut chains = link(ne, &arcs, &ports, &boxes, true)
             .map_err(|s| unresolved_at(ns.point(s.uv), s.size))?;
+        off_other_part(
+            &mut chains,
+            d,
+            form.origin(),
+            ns,
+            tol,
+            &mut Meter { budget, stop },
+        )?;
         balls = node_arms(d, form.origin(), (ns, ne), &ports, &joins, &mut chains, tol)?;
         // A chain that stays in one node's ball lies inside that node: it is no branch.
         chains.retain(|c| {
@@ -9236,6 +9271,7 @@ pub(super) fn traced(
             &floors,
             |e| node_join(e, &abouts, &chains, base),
             |e| out.apart_over(*e).is_some(),
+            |q, work| valley::beside_rim(ns, ne, q, tol, work),
             &mut Meter { budget, stop },
         )?
     };
@@ -9251,6 +9287,7 @@ pub(super) fn traced(
             &floors,
             |e| node_join(e, &abouts, &chains, base).or_else(|| knot.at(e)),
             |e| out.apart_over(*e).is_some(),
+            |q, work| valley::beside_rim(ns, ne, q, tol, work),
             &mut Meter { budget, stop },
         )?;
     }

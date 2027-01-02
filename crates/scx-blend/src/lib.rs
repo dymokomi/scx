@@ -113,6 +113,7 @@ mod chain;
 mod chamfer_section;
 mod cliff;
 mod closed;
+mod closed_rim;
 mod closed_turn;
 mod common_foot;
 mod cone_flat;
@@ -135,11 +136,17 @@ mod edge_reach;
 mod end_face;
 mod end_fits;
 mod end_notes;
+mod end_past_corner;
 mod end_read;
 mod end_sheet;
 mod end_solid;
 mod end_tight;
+mod end_trim;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod end_unread;
 mod ends;
+mod ends_clear;
 mod ends_shown;
 mod enters_past_end;
 mod error;
@@ -193,6 +200,7 @@ mod narrow_end;
 mod narrow_split;
 mod narrowing;
 mod nested;
+mod net_wall;
 mod off_judge;
 mod on_edge;
 mod one_face;
@@ -208,12 +216,15 @@ mod own_turn;
 mod passed_strip;
 mod past_ends;
 mod past_first;
+mod past_mouth;
 mod past_opening;
 mod past_part;
 mod past_seam_end;
 mod past_voids;
 mod past_wall;
 mod patched_corners;
+mod pick_pieces;
+mod picked_wedge;
 mod pieces;
 mod pinched_end;
 mod pinched_wall;
@@ -225,23 +236,30 @@ mod pole_in_band;
 mod prismatic;
 mod query;
 mod rail_apart;
+mod rail_line;
 mod rail_split;
+mod refusal_names;
 mod region_writer;
 mod retried;
 mod rib_march;
 mod rim_after_rim;
+mod rim_beside_edge;
 mod rim_cone;
+mod rim_corner;
 mod rims;
 mod rolled_end;
 pub mod rolling_corner;
 mod rollover;
 mod room;
 mod round_into_wall;
+mod round_room;
 mod run_on;
 mod runout;
 mod saddle_mitre;
+mod seam_passed;
 mod seam_pieces;
 mod seam_through;
+mod section_out;
 mod set_aside;
 mod setback;
 mod short_box;
@@ -250,12 +268,14 @@ mod side_by_side;
 mod side_strip;
 mod side_trim;
 mod size;
+mod slot_end;
 mod split_back;
 mod split_support;
 mod square_end;
 mod square_fill;
 mod square_run;
 mod stand_in;
+mod steady_turn;
 mod stepped_line;
 mod still_line;
 mod straight_on;
@@ -276,15 +296,19 @@ mod touching_faces;
 mod touching_rims;
 mod trace;
 mod turn;
+mod turn_first;
 mod turned_back;
 mod turned_wall;
 mod turns_passed;
 mod two_distance;
 mod unroll;
+mod upright_first;
+mod used_foot;
 mod used_up;
 mod vertex_chamfer;
 mod wedge;
 mod whole_rim;
+mod width_held;
 
 pub use band_cut::BAND_CUT_BASIS;
 pub use bend_corner::BendLimit;
@@ -351,6 +375,7 @@ pub use patched_corners::{
     BlendPatched, CornerPatch, CornerPatchSpec, JumpBasis, PatchedError, ReportedJump, ShortCorner,
     blend_patched, blend_patched_sizes,
 };
+pub use picked_wedge::{Wedge, WedgePick, WedgeWhy};
 pub use pieces::EdgePieces;
 pub use plan::{
     Bend, BlendAsk, Corner, CornerKind, EndKind, JoinKind, Overflow, Plan, Planned, Reads, plan,
@@ -358,9 +383,13 @@ pub use plan::{
 };
 pub use planar_fill::PlanarFillRefusal;
 pub use pole_fault::{DraftFault, PoleFault, PoleLink};
-pub use query::{SIDES_CHAIN_TURN, SIDES_LEAN_APART, edge_faces_along, sides_kept_along_chains};
+pub use query::{
+    SIDES_CHAIN_TURN, SIDES_LEAN_APART, edge_faces_along, sides_kept_along_chains,
+    wedge_faces_along,
+};
 pub use region_writer::RegionError;
 pub use rim_cone::{EndChamfered, RimConeError, ThreadEnd, chamfer_end_by_cone};
+pub use rim_corner::RimCorner;
 pub use room::{Breaker, BreaksThrough};
 pub use setback::{
     CurvedFace, HoleError, HoleSection, Monotone, ScaleClaim, ScaleFound, ScaleGrid, ScaleProof,
@@ -376,6 +405,7 @@ pub use touching_faces::TouchingError;
 pub use trace::{Run, Trace, TraceEnd, trace, trace_across_seams, trace_past};
 pub use turn::SectionMiss;
 pub use two_distance::two_distance_conic;
+pub use unroll::unrolled_like;
 pub use vertex_chamfer::{
     VertexChamfer, VertexChamferRefusal, VertexCorner, VertexCornerEdge, VertexCut, corner_cuts,
     vertex_chamfers, vertex_corner,
